@@ -1,0 +1,13 @@
+[package]
+name = "conflux-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Protocol types and traits for the Conflux sync engine"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+async-trait = { workspace = true }
+futures-core = { workspace = true }

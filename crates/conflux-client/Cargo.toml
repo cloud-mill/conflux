@@ -1,0 +1,21 @@
+[package]
+name = "conflux-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The Conflux client engine: offline-first, self-healing record sync"
+
+[dependencies]
+conflux-core = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+async-trait = { workspace = true }
+futures-util = { workspace = true }
+uuid = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+conflux-server = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

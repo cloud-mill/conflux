@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/conflux-core",
+    "crates/conflux-client",
+    "crates/conflux-server",
+    "crates/conflux-http",
+    "crates/conflux-sqlite",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "An offline-first, self-healing record sync engine"
+
+[workspace.dependencies]
+conflux-core = { path = "crates/conflux-core" }
+conflux-client = { path = "crates/conflux-client" }
+conflux-server = { path = "crates/conflux-server" }
+conflux-http = { path = "crates/conflux-http" }
+conflux-sqlite = { path = "crates/conflux-sqlite" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+async-trait = "0.1"
+futures-core = "0.3"
+futures-util = "0.3"
+uuid = { version = "1", features = ["v4"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tracing = "0.1"
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+eventsource-stream = "0.2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+tempfile = "3"
