@@ -4,9 +4,22 @@
 //!
 //! - **Outbox capture.** Every local mutation writes the record and queues
 //!   an op in one atomic store step, so a crash never loses captured work.
+//! - **Field-level writes.** A put carries a whole payload. A [`Patch`]
+//!   carries only the fields the user changed and is applied, in the
+//!   engine task, to the record as the replica holds it at that moment;
+//!   the result is captured like any put. See [`crate::patch`] for why
+//!   that matters to anything that keeps a record open while others edit
+//!   it.
 //! - **Idempotent push.** Ops carry client-generated ids; before a batch is
 //!   sent its ops are frozen (marked in-flight). A lost response is retried
 //!   with the exact same payloads and the server answers from receipts.
+//! - **Bounded pushes.** The queue leaves in batches bounded by op count
+//!   and by request size, so a long backlog never forms a request the
+//!   server would turn away. An op that no request could carry, because it
+//!   alone is over the size bound or its payload nests deeper than the
+//!   protocol allows, is not sent at all: it is set aside exactly like an
+//!   op the server refused (archived in the recovery log, reported, the
+//!   record repaired from a snapshot), and the queue behind it moves on.
 //! - **Pull is the only data path.** Live events, reconnects and the
 //!   reconcile timer all just trigger the same serialized catch-up; missed
 //!   events are harmless.
@@ -39,21 +52,25 @@
 //! The loop does one thing at a time, with one exception that matters to
 //! users: while a cycle is waiting on the network, local writes are still
 //! captured. Each network call is awaited together with the command
-//! channel, so a [`SyncHandle::put`] issued mid-cycle returns as soon as
-//! the store has it, however slow the server is. That is safe because a
-//! capture only ever touches the record cache and the *unfrozen* tail of
-//! the outbox, and every step of a cycle re-reads the outbox after its
-//! network call returns. (`sync_now` and `shutdown` requests that arrive
+//! channel, so a [`SyncHandle::put`], [`SyncHandle::patch`] or
+//! [`SyncHandle::delete`] issued mid-cycle returns as soon as the store has
+//! it, however slow the server is. That is safe because a capture only
+//! ever touches the record cache and the *unfrozen* tail of the outbox,
+//! and every step of a cycle re-reads the outbox after its network call
+//! returns. (`sync_now` and `shutdown` requests that arrive
 //! mid-cycle wait for the cycle to finish, as they always did.) Reads
 //! never involve the task at all; they go straight to the store.
 
 use crate::config::EngineConfig;
 use crate::events::{SyncEvent, SyncStatus};
+use crate::patch::Patch;
 use conflux_core::hlc::{system_now_ms, Hlc};
-use conflux_core::merge::{stamp_field_clocks, FIELD_CLOCKS_KEY};
+use conflux_core::merge::{stamp_field_clocks_at, FIELD_CLOCKS_KEY};
 use conflux_core::resolver::{PendingWins, Resolution, Resolver};
+use conflux_core::snapshot::{SnapshotStep, SnapshotWalk, Taken};
 use conflux_core::store::{LocalStore, PendingOp, StoreError};
 use conflux_core::transport::{Transport, TransportError};
+use conflux_core::types::{nests_deeper_than, MAX_PAYLOAD_DEPTH};
 use conflux_core::types::{
     OpKind, OpResult, Operation, PullRequest, PushRequest, Record, RecordKey, RecoveryEntry,
     RecoveryKind, RemoteEvent, SyncMeta,
@@ -81,9 +98,41 @@ pub enum EngineError {
     /// task panicked. Queued work is still in the store.
     #[error("engine is shut down")]
     Closed,
-    /// The builder was missing a required part; the message says which.
+    /// The builder was missing a required part, or was given a setting no
+    /// engine can run with; the message says which.
     #[error("engine misconfigured: {0}")]
     Misconfigured(&'static str),
+    /// The write was turned down before it was captured, because it could
+    /// never be synced; the message says why. Nothing was written and
+    /// nothing queued: the record is as it was.
+    #[error("write rejected: {0}")]
+    Rejected(String),
+}
+
+/// The smallest [`EngineConfig::push_bytes`] an engine accepts. A request
+/// that carries a single op with nothing in it is already some 200 bytes,
+/// so a budget below this could carry no op at all, and every write would
+/// be set aside as too large.
+const MIN_PUSH_BYTES: usize = 256;
+
+/// Ops the first read of a flush asks the store for. A flush usually finds
+/// a handful, and reads on from here only when all of these fitted one
+/// request: a backlog of large records is then never loaded two hundred at
+/// a time to send two.
+const FLUSH_FIRST_READ: usize = 16;
+
+/// How often a snapshot is read from the start before the attempt counts
+/// as failed, when the workspace is replaced while it is being read.
+const SNAPSHOT_ATTEMPTS: usize = 3;
+
+/// A snapshot that has been fetched and is about to be adopted.
+struct Incoming {
+    generation: u64,
+    cursor: u64,
+    /// The records, when the snapshot fitted one page or the store has no
+    /// staging area. `None` when they are in the store's staging area,
+    /// put there page by page as they arrived.
+    records: Option<Vec<Record>>,
 }
 
 /// Wall clock in milliseconds since the Unix epoch (injectable for tests).
@@ -97,6 +146,12 @@ enum Command {
         id: String,
         data: Value,
         reply: oneshot::Sender<Result<(), EngineError>>,
+    },
+    Patch {
+        collection: String,
+        id: String,
+        patch: Patch,
+        reply: oneshot::Sender<Result<bool, EngineError>>,
     },
     Delete {
         collection: String,
@@ -227,7 +282,9 @@ impl SyncEngineBuilder {
     /// # Errors
     ///
     /// [`EngineError::Misconfigured`] if the store or transport was not
-    /// set; [`EngineError::Store`] if the store cannot be read.
+    /// set, or if [`EngineConfig::push_bytes`] is below 256, too small for
+    /// a push to carry any op; [`EngineError::Store`] if the store cannot
+    /// be read.
     pub async fn spawn(self) -> Result<SyncHandle, EngineError> {
         let store = self
             .store
@@ -235,6 +292,11 @@ impl SyncEngineBuilder {
         let transport = self
             .transport
             .ok_or(EngineError::Misconfigured("a transport is required"))?;
+        if self.config.push_bytes < MIN_PUSH_BYTES {
+            return Err(EngineError::Misconfigured(
+                "push_bytes is too small for a push to carry any op (the least is 256)",
+            ));
+        }
         let meta = store.meta().await?;
         let pending = store.pending_count().await?;
         // Resume the clock where the last run left it, so an edit made
@@ -297,8 +359,9 @@ impl SyncEngineBuilder {
 /// called or when the last handle is dropped, whichever comes first; either
 /// way queued work stays in the store for the next engine built on it.
 ///
-/// Writes ([`put`](Self::put), [`delete`](Self::delete)) go through the
-/// engine task; reads ([`get`](Self::get), [`list`](Self::list),
+/// Writes ([`put`](Self::put), [`patch`](Self::patch),
+/// [`delete`](Self::delete)) go through the engine task; reads
+/// ([`get`](Self::get), [`list`](Self::list),
 /// [`recovery`](Self::recovery)) go straight to the store and keep working
 /// after shutdown.
 #[derive(Clone)]
@@ -323,9 +386,25 @@ impl SyncHandle {
     ///
     /// For collections listed in [`EngineConfig::field_merged`], an object
     /// payload gets its `_f` field clocks stamped here; do not maintain
-    /// `_f` yourself.
+    /// `_f` yourself. The clocks come from comparing `data` with the record
+    /// as the replica holds it now: every field that differs counts as
+    /// edited by this write. If `data` started as a copy of the record
+    /// read some time ago, that includes fields another replica changed
+    /// since, which this put then reverts everywhere. To change some
+    /// fields of a record that already exists, use
+    /// [`patch`](Self::patch).
+    ///
+    /// A payload is not checked for size here. One too large for any push
+    /// ([`EngineConfig::push_bytes`]) is captured like any other and set
+    /// aside when its turn to be sent comes, the way an op the server
+    /// refused is: see [`SyncEvent::OpRefused`].
     ///
     /// # Errors
+    ///
+    /// [`EngineError::Rejected`] if `data` nests arrays and objects more
+    /// than [`MAX_PAYLOAD_DEPTH`] levels deep: no server takes such a
+    /// payload, and a store that keeps records as JSON could not read it
+    /// back.
     ///
     /// [`EngineError::Store`] if the store rejected the write (nothing was
     /// captured); [`EngineError::Closed`] if the engine has stopped.
@@ -341,6 +420,57 @@ impl SyncHandle {
                 collection: collection.into(),
                 id: id.into(),
                 data,
+                reply,
+            })
+            .await
+            .map_err(|_| EngineError::Closed)?;
+        rx.await.map_err(|_| EngineError::Closed)?
+    }
+
+    /// Change some top-level fields of a record and leave the others as
+    /// the replica holds them. Returns whether a change was queued.
+    ///
+    /// The patch is applied to the record as it is at the moment of
+    /// capture, inside the engine task, so a remote change that landed a
+    /// moment ago is kept unless the patch names the same field. From
+    /// there on it is a put of the resulting payload in every respect:
+    /// captured atomically, coalesced into the record's queued op until
+    /// that op is first sent, never folded into one that was, and sent as
+    /// an ordinary put. Like [`put`](Self::put) it does not wait for the
+    /// network. In a collection listed in [`EngineConfig::field_merged`]
+    /// only the fields that changed get a new clock, a removed field
+    /// included. A field that is left alone keeps the clock it had; if it
+    /// had none (the record was written before the collection was field
+    /// merged) it takes the stamp of that version, which is when it was
+    /// last written, so any later write of the field outranks it.
+    ///
+    /// `Ok(false)` means nothing was written and nothing queued:
+    ///
+    /// - the record does not exist locally (never written, or deleted,
+    ///   whether here or by a deletion that has just arrived). A patch
+    ///   edits a record; it cannot create one, and it does not bring a
+    ///   deleted one back;
+    /// - the record's payload is not a JSON object, so it has no fields;
+    /// - no field would change: every value set is the one already there,
+    ///   and every field removed is already absent.
+    ///
+    /// See [`crate::patch`] for when to prefer this over `put`.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`put`](Self::put).
+    pub async fn patch(
+        &self,
+        collection: impl Into<String>,
+        id: impl Into<String>,
+        patch: Patch,
+    ) -> Result<bool, EngineError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(Command::Patch {
+                collection: collection.into(),
+                id: id.into(),
+                patch,
                 reply,
             })
             .await
@@ -607,6 +737,20 @@ impl Engine {
                 let _ = reply.send(res);
                 self.arm_debounce(wake);
             }
+            Command::Patch {
+                collection,
+                id,
+                patch,
+                reply,
+            } => {
+                let res = self.local_patch(collection, id, patch).await;
+                // A patch that changed nothing queued nothing to flush.
+                let queued = matches!(res, Ok(true));
+                let _ = reply.send(res);
+                if queued {
+                    self.arm_debounce(wake);
+                }
+            }
             Command::Delete {
                 collection,
                 id,
@@ -642,12 +786,12 @@ impl Engine {
 
     /// Await a network call without making local writes wait for it.
     ///
-    /// While `call` is pending, puts and deletes arriving on the command
-    /// channel are captured exactly as the main loop would capture them.
-    /// Everything else is put aside for the main loop: a `sync_now` means
-    /// "run a cycle and tell me when it is done", which cannot be answered
-    /// from inside one, and a shutdown request closes the intake so that
-    /// whatever was sent after it is still refused, not served.
+    /// While `call` is pending, puts, patches and deletes arriving on the
+    /// command channel are captured exactly as the main loop would capture
+    /// them. Everything else is put aside for the main loop: a `sync_now`
+    /// means "run a cycle and tell me when it is done", which cannot be
+    /// answered from inside one, and a shutdown request closes the intake
+    /// so that whatever was sent after it is still refused, not served.
     ///
     /// `call` must own what it needs (a clone of the transport handle, the
     /// request): it runs interleaved with code that mutates the engine.
@@ -667,6 +811,11 @@ impl Engine {
                         let res = self.local_put(collection, id, data).await;
                         let _ = reply.send(res);
                         self.wrote_in_cycle = true;
+                    }
+                    Some(Command::Patch { collection, id, patch, reply }) => {
+                        let res = self.local_patch(collection, id, patch).await;
+                        self.wrote_in_cycle |= matches!(res, Ok(true));
+                        let _ = reply.send(res);
                     }
                     Some(Command::Delete { collection, id, reply }) => {
                         let res = self.local_delete(collection, id).await;
@@ -709,20 +858,75 @@ impl Engine {
         None
     }
 
-    // ----- local writes ---------------------------------------------------
+    // ----- local writes -----
 
     async fn local_put(
         &mut self,
         collection: String,
         id: String,
-        mut data: Value,
+        data: Value,
     ) -> Result<(), EngineError> {
-        let now = self.hlc.now_from_wall((self.clock)());
         let previous = self.store.get_record(&collection, &id).await?;
+        self.capture_put(collection, id, data, previous).await
+    }
+
+    /// Apply a patch to the record the replica holds right now and capture
+    /// the result as a put. Returns whether there was anything to capture.
+    ///
+    /// The read and the capture are not one store transaction and need not
+    /// be: this task is the only writer, and it does nothing else between
+    /// the two.
+    async fn local_patch(
+        &mut self,
+        collection: String,
+        id: String,
+        patch: Patch,
+    ) -> Result<bool, EngineError> {
+        // Stores hand back live records only, so a deleted record is as
+        // absent here as one that never existed: tombstones win.
+        let Some(current) = self.store.get_record(&collection, &id).await? else {
+            return Ok(false);
+        };
+        let Value::Object(mut fields) = current.data.clone() else {
+            return Ok(false);
+        };
+        if !patch.apply(&mut fields) {
+            return Ok(false);
+        }
+        self.capture_put(collection, id, Value::Object(fields), Some(current))
+            .await?;
+        Ok(true)
+    }
+
+    /// Capture a put of `data` over `previous`, the record as the replica
+    /// holds it now (`None` if it holds none).
+    async fn capture_put(
+        &mut self,
+        collection: String,
+        id: String,
+        mut data: Value,
+        previous: Option<Record>,
+    ) -> Result<(), EngineError> {
+        // Turned down before anything is written. Captured, this payload
+        // could not be delivered (a server refuses it, and a request that
+        // carries it may not even parse), and a local store that keeps its
+        // rows as JSON could not read its own queue again.
+        if nests_deeper_than(&data, MAX_PAYLOAD_DEPTH) {
+            return Err(EngineError::Rejected(format!(
+                "the payload is nested more than {MAX_PAYLOAD_DEPTH} levels deep"
+            )));
+        }
+        let now = self.hlc.now_from_wall((self.clock)());
         if self.config.field_merged.contains(&collection) {
             // Clocks are diffed against what this replica currently shows,
             // so only the fields the user actually changed get a new stamp.
-            stamp_field_clocks(previous.as_ref().map(|r| &r.data), &mut data, now);
+            // A version without clocks lends its own stamp to the fields
+            // left alone: that is when they were last written.
+            let shown = previous
+                .as_ref()
+                .filter(|r| !r.deleted)
+                .map(|r| (&r.data, r.updated_at));
+            stamp_field_clocks_at(shown, &mut data, now);
         }
         let record = Record {
             collection: collection.clone(),
@@ -766,7 +970,7 @@ impl Engine {
         Ok(())
     }
 
-    // ----- the sync cycle -------------------------------------------------
+    // ----- the sync cycle -----
 
     /// One full convergence attempt: flush the outbox, repair with a
     /// snapshot if needed, pull the changefeed.
@@ -811,17 +1015,36 @@ impl Engine {
     /// Push the outbox, a batch at a time, until it is empty or something
     /// stops us.
     ///
+    /// A batch is a run of ops from the head of the queue, bounded twice:
+    /// by [`EngineConfig::push_batch`] ops and by
+    /// [`EngineConfig::push_bytes`] of request body. The second bound is
+    /// what keeps a backlog of large records deliverable. A server limits
+    /// the size of a request, and a request above the limit is turned away
+    /// whole; resending it can never succeed, so a batch cut by count alone
+    /// could stop the queue for good.
+    ///
+    /// The same reasoning covers a single op that is over the bound by
+    /// itself, or whose payload nests too deep to be parsed. No request
+    /// can deliver it, and sending it anyway would stop the queue just as
+    /// surely. Such an op is set aside before anything is sent (see
+    /// [`Self::set_aside`]) and the ops behind it go out as usual.
+    ///
     /// Every round must shorten the queue. A push that the server accepts
     /// but that settles nothing (no outcome for any op we sent, or the
     /// settled ops could not be removed locally) counts as a failed
     /// attempt and is retried with backoff like any other; without that
     /// rule the same batch would be resent in a tight loop.
     async fn flush(&mut self) {
+        let limit = self.config.push_batch.max(1);
+        // How many ops the next read asks the store for. It starts small
+        // and follows what the batches turn out to hold, so that building
+        // a batch reads about as much as the batch sends.
+        let mut ask = limit.min(FLUSH_FIRST_READ);
         loop {
             // Always from the head of the queue: ops left in flight by an
             // earlier failed attempt are resent first, in their original
             // order, before anything newer.
-            let pending = match self.store.pending_ops(self.config.push_batch).await {
+            let mut pending = match self.store.pending_ops(ask).await {
                 Ok(p) => p,
                 Err(e) => {
                     // A local failure is not an outage: the engine stays
@@ -834,6 +1057,41 @@ impl Engine {
             if pending.is_empty() {
                 return;
             }
+            let mut req = PushRequest {
+                client_id: self.meta.client_id.clone(),
+                generation: self.meta.generation,
+                ops: Vec::new(),
+            };
+            let envelope = request_len(&req);
+            // Ops past the byte budget stay where they are, frozen or not,
+            // and lead the next round. An op that an earlier attempt froze
+            // as part of a larger batch may therefore travel in a smaller
+            // one now; receipts are per op, so that is the same resend.
+            let fits = batch_len(&pending, envelope, self.config.push_bytes);
+            if let Some(reason) = undeliverable(&pending[0].op, fits, &req, &self.config) {
+                // The op at the head can never be sent. It leaves the
+                // queue here, and the round starts over with what was
+                // behind it.
+                let head = pending.swap_remove(0);
+                if !self.set_aside(head, reason).await {
+                    return;
+                }
+                continue;
+            }
+            if fits == pending.len() && pending.len() == ask && ask < limit {
+                // Everything read fits one request, and there may be more
+                // behind it: read further before deciding where the batch
+                // ends.
+                ask = ask.saturating_mul(2).min(limit);
+                continue;
+            }
+            if fits < pending.len() {
+                // The byte budget ended the batch. The next one is likely
+                // to be as long, so read that many, and one more to see
+                // where it ends.
+                ask = (fits + 1).min(limit);
+            }
+            pending.truncate(fits);
             // Freeze BEFORE sending, durably. If the mark cannot be written
             // we must not send: an unfrozen op could be coalesced with a
             // later edit after the server had already receipted its id.
@@ -842,11 +1100,7 @@ impl Engine {
                 tracing::error!(error = %e, "freezing outbox batch failed");
                 return;
             }
-            let req = PushRequest {
-                client_id: self.meta.client_id.clone(),
-                generation: self.meta.generation,
-                ops: pending.iter().map(|p| p.op.clone()).collect(),
-            };
+            req.ops = pending.iter().map(|p| p.op.clone()).collect();
             let transport = self.transport.clone();
             let pushed = self
                 .serving_writes(async move { transport.push(req).await })
@@ -939,7 +1193,9 @@ impl Engine {
                             ops: vec![op.clone()],
                             replaced: Vec::new(),
                         };
-                        let _ = self.store.add_recovery(&entry).await;
+                        if !self.archive(&entry).await {
+                            continue;
+                        }
                     }
                     self.emit(SyncEvent::OpSkipped {
                         op: op.clone(),
@@ -957,7 +1213,9 @@ impl Engine {
                         ops: vec![op.clone()],
                         replaced: Vec::new(),
                     };
-                    let _ = self.store.add_recovery(&entry).await;
+                    if !self.archive(&entry).await {
+                        continue;
+                    }
                     self.emit(SyncEvent::OpRefused {
                         op: op.clone(),
                         reason,
@@ -983,7 +1241,8 @@ impl Engine {
         }
         // Recovery entries were written above, before this removal. A crash
         // in between resends the ops and archives them a second time: a
-        // duplicate entry, never a lost one.
+        // duplicate entry, never a lost one. An op whose entry could not
+        // be written is not in `remove` at all (see `archive`).
         match self.store.remove_ops(&remove).await {
             Ok(()) => true,
             Err(e) => {
@@ -991,6 +1250,44 @@ impl Engine {
                 false
             }
         }
+    }
+
+    /// Write a recovery entry, and say whether it is on record.
+    ///
+    /// The recovery log is the only place a payload the server turned down
+    /// survives, so an op is let go of only once its entry is written. If
+    /// the store fails here the caller leaves the op where it is: queued,
+    /// to be sent and answered again, and archived then. Nothing is
+    /// reported to the application either, since the report would be of
+    /// something that has not happened yet.
+    async fn archive(&self, entry: &RecoveryEntry) -> bool {
+        match self.store.add_recovery(entry).await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::error!(error = %e, "writing the recovery log failed; keeping the op queued");
+                false
+            }
+        }
+    }
+
+    /// Take an op that can never be delivered out of the queue, the way an
+    /// op the server refused leaves it: its payload goes to the recovery
+    /// log, [`SyncEvent::OpRefused`] reports it, and the replica is marked
+    /// for a snapshot repair, which puts the record back to what the
+    /// server holds. Returns whether the op left the queue.
+    ///
+    /// Sending it instead would get the whole request turned away, every
+    /// time, with everything queued behind the op waiting for ever. An op
+    /// that an earlier attempt did send (under a larger budget) may in
+    /// fact have been applied; the repair makes the replica agree with the
+    /// server either way.
+    async fn set_aside(&mut self, op: PendingOp, reason: String) -> bool {
+        let refusal = conflux_core::types::OpOutcome {
+            op_id: op.op.op_id.clone(),
+            result: OpResult::Refused { reason },
+        };
+        self.absorb_push_outcomes(std::slice::from_ref(&op), vec![refusal])
+            .await
     }
 
     /// Catch up on the changefeed, page by page, from the replica's cursor.
@@ -1178,6 +1475,167 @@ impl Engine {
         Ok(())
     }
 
+    /// Fetch a snapshot, a page at a time.
+    ///
+    /// A snapshot that fits one page is returned as it is. A larger one
+    /// goes into the store's staging area page by page, so the engine
+    /// never holds more than a page of it: the pages up to where the
+    /// workspace stood at the start, then the changes made meanwhile (see
+    /// [`SnapshotWalk`]). Local writes are captured throughout; they go to
+    /// the record cache and the outbox, which staging does not touch.
+    ///
+    /// `None` when there is nothing to adopt. A transport failure has been
+    /// reported with [`Self::fail`]; a store failure has been logged, and
+    /// the snapshot is asked for again on a later cycle.
+    async fn fetch_snapshot(&mut self) -> Option<Incoming> {
+        for _ in 0..SNAPSHOT_ATTEMPTS {
+            let transport = self.transport.clone();
+            let first = self
+                .serving_writes(async move { transport.snapshot_page(0).await })
+                .await;
+            let first = match first {
+                Ok(page) => page,
+                Err(e) => {
+                    self.fail(&e);
+                    return None;
+                }
+            };
+            let mut walk = SnapshotWalk::new(&first);
+            if walk.next_step().is_none() {
+                // The whole workspace in one page (or a transport that
+                // does not page, and has it all in memory already).
+                return Some(Incoming {
+                    generation: first.generation,
+                    cursor: first.cursor,
+                    records: Some(first.records),
+                });
+            }
+            match self.store.begin_staged_snapshot().await {
+                Ok(true) => {}
+                Ok(false) => return self.fetch_whole_snapshot().await,
+                Err(e) => {
+                    tracing::error!(error = %e, "preparing to stage a snapshot failed");
+                    return None;
+                }
+            }
+            if !self.stage(first.records).await {
+                return None;
+            }
+            let mut replaced = false;
+            while let Some(step) = walk.next_step() {
+                let transport = self.transport.clone();
+                let answer = match step {
+                    SnapshotStep::Page { after } => self
+                        .serving_writes(async move { transport.snapshot_page(after).await })
+                        .await
+                        .and_then(|page| Ok((walk.page(&page)?, page.records))),
+                    SnapshotStep::Changes { since } => {
+                        let request = PullRequest {
+                            since,
+                            limit: self.config.pull_limit,
+                        };
+                        self.serving_writes(async move { transport.pull(request).await })
+                            .await
+                            .map(|page| (walk.changes(&page), page.changes))
+                    }
+                };
+                match answer {
+                    Ok((Taken::Keep, records)) => {
+                        if !self.stage(records).await {
+                            return None;
+                        }
+                    }
+                    Ok((Taken::StartOver, _)) => {
+                        replaced = true;
+                        break;
+                    }
+                    Err(e) => {
+                        self.fail(&e);
+                        return None;
+                    }
+                }
+            }
+            if !replaced {
+                return Some(Incoming {
+                    generation: walk.generation(),
+                    cursor: walk.cursor(),
+                    records: None,
+                });
+            }
+            tracing::info!("the workspace was replaced while its snapshot was read; starting over");
+        }
+        self.fail(&TransportError::Unavailable(
+            "the workspace was replaced each time its snapshot was being read".into(),
+        ));
+        None
+    }
+
+    /// The snapshot in one piece, for a store with nowhere to stage it.
+    async fn fetch_whole_snapshot(&mut self) -> Option<Incoming> {
+        let transport = self.transport.clone();
+        let fetched = self
+            .serving_writes(async move { transport.snapshot().await })
+            .await;
+        match fetched {
+            Ok(snap) => Some(Incoming {
+                generation: snap.generation,
+                cursor: snap.cursor,
+                records: Some(snap.records),
+            }),
+            Err(e) => {
+                self.fail(&e);
+                None
+            }
+        }
+    }
+
+    /// Put one page of an arriving snapshot into the store's staging area.
+    /// `false` if the store failed, which ends this reading.
+    async fn stage(&mut self, records: Vec<Record>) -> bool {
+        for record in &records {
+            self.observe_clocks(record);
+        }
+        match self.store.stage_snapshot(&records).await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::error!(error = %e, "staging a page of the snapshot failed");
+                false
+            }
+        }
+    }
+
+    /// The versions a snapshot holds of the records that have queued work,
+    /// in the snapshot's order when it is in memory and in queue order
+    /// when it is staged.
+    async fn snapshot_rows(
+        &self,
+        snap: &Incoming,
+        pending: &[PendingOp],
+    ) -> Result<Vec<Record>, StoreError> {
+        let mut keys: HashSet<RecordKey> = HashSet::new();
+        match &snap.records {
+            Some(records) => {
+                keys.extend(pending.iter().map(|p| p.op.key()));
+                Ok(records
+                    .iter()
+                    .filter(|r| keys.contains(&r.key()))
+                    .cloned()
+                    .collect())
+            }
+            None => {
+                let mut rows = Vec::new();
+                for p in pending {
+                    if !keys.insert(p.op.key()) {
+                        continue;
+                    }
+                    let staged = self.store.staged_record(&p.op.collection, &p.op.id).await?;
+                    rows.extend(staged);
+                }
+                Ok(rows)
+            }
+        }
+    }
+
     /// Full replace from a snapshot, with restore adoption semantics:
     /// archive what the replay overlays, rebase foreign-generation work per
     /// op, then overlay still-queued intent so committed edits never
@@ -1192,13 +1650,18 @@ impl Engine {
     /// The steps below are separate store transactions, not one. The order
     /// is chosen so that stopping after any of them is recoverable:
     ///
+    /// 0. *fetch* - a snapshot of more than one page is put into the
+    ///    store's staging area as it arrives, where no reader sees it.
+    ///    Stopping here leaves the replica exactly as it was; the staging
+    ///    area is emptied when the next reading begins;
     /// 1. *archive* - repeated on retry, at worst a duplicate log entry;
     /// 2. *restamp ops* - makes the ops native to the new generation, so a
     ///    retry sees nothing foreign and does not archive them again (this
     ///    is why the gate is per op and not "did the meta change");
-    /// 3. *replace records + cursor + generation* - one transaction; until
-    ///    it commits the replica still claims the old generation, so the
-    ///    next push is fenced and adoption simply restarts;
+    /// 3. *replace records + cursor + generation* - one transaction, from
+    ///    memory or from the staging area; until it commits the replica
+    ///    still claims the old generation, so the next push is fenced and
+    ///    adoption simply restarts;
     /// 4. *overlay queued intent* - cosmetic; if lost, the edits are still
     ///    queued and reappear when their push is pulled back.
     ///
@@ -1210,16 +1673,8 @@ impl Engine {
     /// repair is kept in the store's repair flag from the moment the ops
     /// that caused it are removed until this routine has succeeded.
     async fn force_snapshot(&mut self) {
-        let transport = self.transport.clone();
-        let fetched = self
-            .serving_writes(async move { transport.snapshot().await })
-            .await;
-        let snap = match fetched {
-            Ok(s) => s,
-            Err(e) => {
-                self.fail(&e);
-                return;
-            }
+        let Some(snap) = self.fetch_snapshot().await else {
+            return;
         };
         self.online_ok();
         // Generations only ever increase, and within one generation the
@@ -1238,7 +1693,8 @@ impl Engine {
             self.needs_snapshot = false;
             return;
         }
-        for r in &snap.records {
+        // (Staged records were observed page by page as they arrived.)
+        for r in snap.records.iter().flatten() {
             self.observe_clocks(r);
         }
 
@@ -1249,6 +1705,17 @@ impl Engine {
             Ok(p) => p,
             Err(e) => {
                 tracing::error!(error = %e, "reading outbox for snapshot adoption failed");
+                return;
+            }
+        };
+
+        // The snapshot's own version of every record with queued work.
+        // These few are all the adoption needs to look at, which is what
+        // lets the rest of a large snapshot stay out of memory.
+        let overlaid = match self.snapshot_rows(&snap, &pending).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::error!(error = %e, "reading the staged snapshot failed; not adopting yet");
                 return;
             }
         };
@@ -1267,8 +1734,7 @@ impl Engine {
                 // A real restore. Before the replay overwrites them, keep
                 // the restored versions of every record it will touch.
                 let keys: HashSet<RecordKey> = foreign.iter().map(|p| p.op.key()).collect();
-                let replaced: Vec<Record> = snap
-                    .records
+                let replaced: Vec<Record> = overlaid
                     .iter()
                     .filter(|r| keys.contains(&r.key()))
                     .cloned()
@@ -1280,8 +1746,13 @@ impl Engine {
                     ops: foreign.iter().map(|p| p.op.clone()).collect(),
                     replaced,
                 };
+                // Without the entry the replay would overwrite the
+                // restored versions with no record of what they were.
+                // Stop here instead: the replica still claims the old
+                // generation, so adoption starts over on the next attempt.
                 if let Err(e) = self.store.add_recovery(&entry).await {
-                    tracing::error!(error = %e, "archiving restore replay failed");
+                    tracing::error!(error = %e, "archiving restore replay failed; not adopting yet");
+                    return;
                 }
             }
             let ids: Vec<String> = foreign.iter().map(|p| p.op.op_id.clone()).collect();
@@ -1291,11 +1762,19 @@ impl Engine {
             }
         }
 
-        if let Err(e) = self
-            .store
-            .replace_with_snapshot(&snap.records, snap.generation, snap.cursor)
-            .await
-        {
+        let adopted = match &snap.records {
+            Some(records) => {
+                self.store
+                    .replace_with_snapshot(records, snap.generation, snap.cursor)
+                    .await
+            }
+            None => {
+                self.store
+                    .replace_with_staged_snapshot(snap.generation, snap.cursor)
+                    .await
+            }
+        };
+        if let Err(e) = adopted {
             tracing::error!(error = %e, "applying snapshot failed");
             return;
         }
@@ -1306,7 +1785,7 @@ impl Engine {
         // Overlaid records inherit the snapshot row's seq (0 if the snapshot
         // has no such row), keeping version-monotonic pulls meaningful.
         let snapshot_seq: HashMap<RecordKey, u64> =
-            snap.records.iter().map(|r| (r.key(), r.seq)).collect();
+            overlaid.iter().map(|r| (r.key(), r.seq)).collect();
         for p in &pending {
             let result = match p.op.kind {
                 OpKind::Put => match &p.op.data {
@@ -1361,7 +1840,7 @@ impl Engine {
         });
     }
 
-    // ----- plumbing -------------------------------------------------------
+    // ----- plumbing -----
 
     /// Ratchet the HLC past every clock riding in a remote record, so this
     /// replica's next edit outranks everything it has seen.
@@ -1448,5 +1927,208 @@ impl Engine {
 
     fn emit(&self, event: SyncEvent) {
         let _ = self.events.send(event);
+    }
+}
+
+// ----- sizing a push -----
+
+/// A sink that counts what is written to it: the size of a JSON encoding
+/// without the allocation of building one.
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Bytes that `encode` writes. A value that cannot be encoded counts as
+/// larger than any budget, so it is never batched with anything else.
+fn encoded_len(encode: impl FnOnce(&mut ByteCount) -> serde_json::Result<()>) -> usize {
+    let mut count = ByteCount(0);
+    match encode(&mut count) {
+        Ok(()) => count.0,
+        Err(_) => usize::MAX,
+    }
+}
+
+/// Size of a push request as compact JSON, the body an HTTP transport
+/// sends.
+fn request_len(req: &PushRequest) -> usize {
+    encoded_len(|sink| serde_json::to_writer(sink, req))
+}
+
+/// How many ops from the head of `queue` one push request carries: the
+/// longest run whose request body stays within `budget` bytes. That is 0
+/// when not even the first op fits a request of its own.
+///
+/// `envelope` is the size of the request with no ops in it. Each op adds
+/// its own encoding, and one byte for the comma between it and the op
+/// before; the unit tests check that sum against the real encoding.
+fn batch_len(queue: &[PendingOp], envelope: usize, budget: usize) -> usize {
+    let mut size = envelope;
+    for (taken, pending) in queue.iter().enumerate() {
+        let op = encoded_len(|sink| serde_json::to_writer(sink, &pending.op));
+        size = size
+            .saturating_add(op)
+            .saturating_add(usize::from(taken > 0));
+        if size > budget {
+            return taken;
+        }
+    }
+    queue.len()
+}
+
+/// Why the op at the head of the queue can never be delivered, if it
+/// cannot. `fits` is what [`batch_len`] made of the queue and `empty` the
+/// request with no ops in it.
+///
+/// Two things make an op undeliverable whatever the server: a payload
+/// nested deeper than the protocol allows (new writes are turned down for
+/// that at capture; this is for an op queued by an earlier build), and an
+/// encoding that no request within [`EngineConfig::push_bytes`] can hold.
+fn undeliverable(
+    head: &Operation,
+    fits: usize,
+    empty: &PushRequest,
+    config: &EngineConfig,
+) -> Option<String> {
+    if head
+        .data
+        .as_ref()
+        .is_some_and(|data| nests_deeper_than(data, MAX_PAYLOAD_DEPTH))
+    {
+        return Some(format!(
+            "not sent: the payload is nested more than {MAX_PAYLOAD_DEPTH} levels deep"
+        ));
+    }
+    if fits > 0 {
+        return None;
+    }
+    let alone = request_len(&PushRequest {
+        ops: vec![head.clone()],
+        ..empty.clone()
+    });
+    Some(format!(
+        "not sent: a push carrying this op alone would be {alone} bytes, \
+         over the limit of {} (EngineConfig::push_bytes)",
+        config.push_bytes
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn queue(payloads: &[Value]) -> Vec<PendingOp> {
+        payloads
+            .iter()
+            .enumerate()
+            .map(|(n, data)| PendingOp {
+                op: Operation {
+                    op_id: format!("op-{n}"),
+                    collection: "notes".into(),
+                    id: format!("n{n}"),
+                    kind: OpKind::Put,
+                    data: Some(data.clone()),
+                    updated_at: 1024 + n as u64,
+                    generation: 1,
+                },
+                inflight: false,
+            })
+            .collect()
+    }
+
+    fn request(ops: &[PendingOp]) -> PushRequest {
+        PushRequest {
+            client_id: "client-1".into(),
+            generation: 1,
+            ops: ops.iter().map(|p| p.op.clone()).collect(),
+        }
+    }
+
+    /// The real size of the request that carries the first `n` ops.
+    fn body_len(queue: &[PendingOp], n: usize) -> usize {
+        serde_json::to_vec(&request(&queue[..n])).unwrap().len()
+    }
+
+    #[test]
+    fn a_batch_is_the_longest_run_of_ops_whose_request_fits_the_budget() {
+        let queue = queue(&[
+            json!({ "body": "first" }),
+            json!({ "body": "the second one, a little longer" }),
+            json!({ "body": "third", "tags": ["a", "b"] }),
+            json!(null),
+        ]);
+        let envelope = request_len(&request(&[]));
+
+        for n in 1..=queue.len() {
+            let exact = body_len(&queue, n);
+            // A budget of exactly the request's size admits it...
+            assert_eq!(batch_len(&queue, envelope, exact), n);
+            // ...and one byte less leaves the last op for the next push.
+            assert_eq!(batch_len(&queue, envelope, exact - 1), n - 1);
+        }
+        assert_eq!(batch_len(&queue, envelope, usize::MAX), queue.len());
+    }
+
+    #[test]
+    fn an_op_that_fits_no_request_fits_no_batch() {
+        let queue = queue(&[json!({ "body": "x".repeat(4096) }), json!({})]);
+        let empty = request(&[]);
+        let envelope = request_len(&empty);
+        assert_eq!(batch_len(&queue, envelope, 100), 0);
+        assert_eq!(batch_len(&queue, envelope, 0), 0);
+        assert_eq!(batch_len(&[], envelope, 0), 0);
+
+        // The flush is told why, with the numbers an operator needs.
+        let config = EngineConfig {
+            push_bytes: 100,
+            ..EngineConfig::default()
+        };
+        let reason = undeliverable(&queue[0].op, 0, &empty, &config).expect("too large");
+        let alone = body_len(&queue, 1);
+        assert!(reason.contains(&alone.to_string()), "{reason}");
+        assert!(reason.contains("limit of 100"), "{reason}");
+        // An op that fits is none of its business.
+        assert_eq!(undeliverable(&queue[1].op, 1, &empty, &config), None);
+    }
+
+    #[test]
+    fn an_op_nested_too_deep_is_undeliverable_whatever_its_size() {
+        let mut deep = json!("leaf");
+        for _ in 0..=MAX_PAYLOAD_DEPTH {
+            deep = Value::Array(vec![deep]);
+        }
+        let queue = queue(&[deep, json!({ "fine": [1, 2, 3] })]);
+        let empty = request(&[]);
+        let config = EngineConfig::default();
+        let fits = batch_len(&queue, request_len(&empty), config.push_bytes);
+        assert_eq!(fits, 2, "small enough to send, were it not for the depth");
+        let reason = undeliverable(&queue[0].op, fits, &empty, &config).expect("too deep");
+        assert!(reason.contains("nested"), "{reason}");
+        assert_eq!(undeliverable(&queue[1].op, fits, &empty, &config), None);
+        // A delete has no payload to measure.
+        let mut delete = queue[1].op.clone();
+        delete.kind = OpKind::Delete;
+        delete.data = None;
+        assert_eq!(undeliverable(&delete, fits, &empty, &config), None);
+    }
+
+    #[test]
+    fn deletes_are_sized_like_any_other_op() {
+        let mut queue = queue(&[json!({ "body": "kept" }), json!({})]);
+        queue[1].op.kind = OpKind::Delete;
+        queue[1].op.data = None;
+        let envelope = request_len(&request(&[]));
+        let exact = body_len(&queue, 2);
+        assert_eq!(batch_len(&queue, envelope, exact), 2);
+        assert_eq!(batch_len(&queue, envelope, exact - 1), 1);
     }
 }

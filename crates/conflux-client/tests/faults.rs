@@ -8,11 +8,13 @@
 mod common;
 
 use common::*;
-use conflux_client::{EngineConfig, EngineError, MemoryStore, SyncEngine, SyncStatus};
+use conflux_client::{EngineConfig, EngineError, MemoryStore, SyncEngine, SyncEvent, SyncStatus};
 use conflux_core::hlc::Hlc;
-use conflux_core::types::Record;
+use conflux_core::types::{Record, RecoveryKind};
 use conflux_core::LocalStore;
-use conflux_server::{LoopbackTransport, ServerStore};
+use conflux_server::{
+    BasicValidator, LoopbackTransport, Lww, MemoryServerStore, ServerStore, SyncCore,
+};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
@@ -168,7 +170,7 @@ async fn reconnecting_heals_at_once_without_waiting_out_the_backoff() {
     assert_eq!(server_data(&core, "tasks", "t1").await, Some(json!({})));
 }
 
-// ----- recovering without being nudged --------------------------------------
+// ----- recovering without being nudged -----
 
 /// Retries have to probe the server even when there is nothing to push. A
 /// read-mostly replica on a transport without live events has no other way
@@ -260,7 +262,7 @@ async fn an_idle_replica_with_rejected_credentials_polls_at_the_slowest_rate_too
     assert_eq!(gaps[..3], [ms(500), ms(500), ms(500)]);
 }
 
-// ----- a push that gets nowhere ---------------------------------------------
+// ----- a push that gets nowhere -----
 
 /// A push the server accepts must shorten the queue. If it settles nothing
 /// (here: a reply with no outcome for the op that was sent), resending at
@@ -343,7 +345,132 @@ async fn answered_ops_the_store_cannot_remove_are_retried_and_applied_once() {
     assert_eq!(a.data("tasks", "t1").await, Some(json!({ "v": 1 })));
 }
 
-// ----- a misbehaving peer ---------------------------------------------------
+/// How many times the engine has reported an op as refused.
+fn refusals(events: &mut tokio::sync::broadcast::Receiver<SyncEvent>) -> usize {
+    let mut count = 0;
+    while let Ok(event) = events.try_recv() {
+        count += usize::from(matches!(event, SyncEvent::OpRefused { .. }));
+    }
+    count
+}
+
+/// The recovery log is the only place a refused payload survives. If it
+/// cannot be written, the op must stay queued: dropping it then would lose
+/// the user's data with nothing to show for it.
+#[tokio::test(start_paused = true)]
+async fn a_refused_op_is_kept_until_its_payload_is_on_record() {
+    let core = Arc::new(SyncCore::with(
+        MemoryServerStore::new(),
+        BasicValidator::with_collections(["tasks"]),
+        Lww::default(),
+    ));
+    let a = Rig::new(&core)
+        .config(backoff_config())
+        .polling_only()
+        .spawn()
+        .await;
+    a.settle().await;
+    let mut events = a.sync.events();
+
+    a.store.fail_recovery(true);
+    let unwanted = json!({ "kept": "safe" });
+    a.sync
+        .put("forbidden", "x", unwanted.clone())
+        .await
+        .unwrap();
+    a.sync.put("tasks", "ok", json!({})).await.unwrap();
+    a.sync.sync_now().await.unwrap();
+
+    // The server refused the op and took the one behind it. The refusal
+    // could not be archived, so the op is still queued, still shown, and
+    // nothing has been announced.
+    assert_eq!(server_data(&core, "tasks", "ok").await, Some(json!({})));
+    let queued = a.outbox().await;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].op.collection, "forbidden");
+    assert_eq!(queued[0].op.data, Some(unwanted.clone()));
+    assert_eq!(a.data("forbidden", "x").await, Some(unwanted.clone()));
+    assert_eq!(refusals(&mut events), 0);
+    assert_eq!(a.sync.status(), SyncStatus::Offline { pending: 1 });
+
+    // It is retried at the backoff's pace, not in a loop.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(a.wire.pushes().len() < 20, "{}", a.wire.pushes().len());
+    assert_eq!(a.outbox().await.len(), 1);
+    assert_eq!(refusals(&mut events), 0);
+
+    // Once the log can be written the op is archived, announced once, and
+    // only then let go.
+    a.store.fail_recovery(false);
+    wait_until!(
+        "the refusal to settle",
+        a.sync.status() == SyncStatus::Synced
+    );
+    let recovery = a.sync.recovery().await.unwrap();
+    assert_eq!(recovery.len(), 1);
+    assert_eq!(recovery[0].kind, RecoveryKind::Refused);
+    assert_eq!(recovery[0].ops[0].data, Some(unwanted));
+    assert_eq!(refusals(&mut events), 1);
+    assert!(a.outbox().await.is_empty());
+    assert_eq!(a.data("forbidden", "x").await, None);
+}
+
+/// The same rule for an op the engine sets aside itself, and for an edit
+/// that lost a conflict when those are being archived.
+#[tokio::test(start_paused = true)]
+async fn an_op_set_aside_or_skipped_is_kept_until_it_is_on_record_too() {
+    let core = server();
+    let config = EngineConfig {
+        push_bytes: 2_500,
+        archive_skipped: true,
+        ..backoff_config()
+    };
+    let a = Rig::new(&core)
+        .clock(1_000_000)
+        .config(config)
+        .polling_only()
+        .spawn()
+        .await;
+    let b = client(&core, 2_000_000).await;
+    a.sync.put("tasks", "t1", json!({ "v": 0 })).await.unwrap();
+    settle_all(&[&a, &b]).await;
+
+    // `a` loses a conflict on t1 and queues a record too large to send.
+    a.go_offline();
+    a.sync
+        .put("tasks", "t1", json!({ "v": "a" }))
+        .await
+        .unwrap();
+    b.sync
+        .put("tasks", "t1", json!({ "v": "b" }))
+        .await
+        .unwrap();
+    b.settle().await;
+    let large = json!({ "body": "x".repeat(5_000) });
+    a.sync.put("tasks", "large", large.clone()).await.unwrap();
+
+    a.store.fail_recovery(true);
+    a.go_online();
+    a.sync.sync_now().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Neither op has left the queue, and neither payload is gone.
+    let queued: Vec<String> = a.outbox().await.into_iter().map(|p| p.op.id).collect();
+    assert_eq!(queued, ["t1", "large"]);
+    assert!(a.sync.recovery().await.unwrap().is_empty());
+
+    a.store.fail_recovery(false);
+    wait_until!("both to settle", a.sync.status() == SyncStatus::Synced);
+    let recovery = a.sync.recovery().await.unwrap();
+    let kinds: Vec<RecoveryKind> = recovery.iter().map(|e| e.kind).collect();
+    assert_eq!(kinds, [RecoveryKind::Skipped, RecoveryKind::Refused]);
+    assert_eq!(recovery[0].ops[0].data, Some(json!({ "v": "a" })));
+    assert_eq!(recovery[1].ops[0].data, Some(large));
+    assert!(a.outbox().await.is_empty());
+    assert_eq!(a.data("tasks", "t1").await, Some(json!({ "v": "b" })));
+    assert_eq!(a.data("tasks", "large").await, None);
+}
+
+// ----- a misbehaving peer -----
 
 /// A stamp of `u64::MAX` cannot come out of any clock. The reference
 /// server refuses to store one (see its `core` tests), but a replica
@@ -397,7 +524,7 @@ async fn a_stamp_no_clock_could_have_made_does_not_stop_a_replica_from_writing()
     assert_eq!(Hlc::wall_ms(mine.updated_at), 1_000_000);
 }
 
-// ----- lifecycle -----------------------------------------------------------
+// ----- lifecycle -----
 
 #[tokio::test]
 async fn spawning_without_a_store_or_a_transport_is_a_configuration_error() {
@@ -560,7 +687,7 @@ async fn a_pending_repair_survives_a_restart() {
     assert_eq!(a.wire.snapshot_count(), 0);
 }
 
-// ----- requests that arrive while a cycle is on the wire -------------------
+// ----- requests that arrive while a cycle is on the wire -----
 
 #[tokio::test(start_paused = true)]
 async fn sync_now_called_during_a_cycle_still_gets_a_cycle_of_its_own() {

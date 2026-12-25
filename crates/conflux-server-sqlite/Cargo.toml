@@ -1,0 +1,23 @@
+[package]
+name = "conflux-server-sqlite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "SQLite-backed ServerStore for Conflux servers"
+
+[dependencies]
+conflux-core = { workspace = true }
+conflux-server = { workspace = true }
+serde_json = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+rusqlite = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+# Real engines against a server on this store, restarts included.
+conflux-client = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+tokio-stream = { workspace = true }

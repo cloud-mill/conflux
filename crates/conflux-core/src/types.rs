@@ -28,6 +28,58 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// The deepest a payload may nest arrays and objects inside one another.
+/// A scalar has depth 0, `{}` and `[]` have depth 1, `{"a": [1]}` has
+/// depth 2.
+///
+/// The bound exists because JSON parsers stop at some depth (`serde_json`
+/// at 128 levels for a whole document) and a payload always travels and
+/// rests inside other JSON: a push, a pull page, a snapshot, a recovery
+/// entry. A payload deeper than the parser allows can be written and then
+/// never read back, by the store that holds it or by the replicas it is
+/// sent to. One limit that every part enforces keeps such a payload from
+/// getting in: a server refuses the op, and the client engine refuses the
+/// write.
+pub const MAX_PAYLOAD_DEPTH: usize = 100;
+
+/// Whether `value` nests arrays and objects more than `max` levels deep.
+/// See [`MAX_PAYLOAD_DEPTH`] for how depth is counted.
+///
+/// Walks the value with a stack of its own, so a value nested deeper than
+/// the call stack could follow is measured like any other.
+///
+/// ```
+/// use conflux_core::types::nests_deeper_than;
+/// use serde_json::json;
+///
+/// assert!(!nests_deeper_than(&json!("flat"), 0));
+/// assert!(!nests_deeper_than(&json!({ "tags": ["a", "b"] }), 2));
+/// assert!(nests_deeper_than(&json!({ "tags": ["a", "b"] }), 1));
+/// ```
+pub fn nests_deeper_than(value: &Value, max: usize) -> bool {
+    // Each entry is a value and the number of containers around it.
+    let mut open: Vec<(&Value, usize)> = vec![(value, 0)];
+    while let Some((value, around)) = open.pop() {
+        let depth = around + 1;
+        match value {
+            Value::Array(items) => {
+                if depth > max {
+                    return true;
+                }
+                open.extend(items.iter().map(|item| (item, depth)));
+            }
+            Value::Object(fields) => {
+                if depth > max {
+                    return true;
+                }
+                open.extend(fields.values().map(|field| (field, depth)));
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Identifies one record inside a workspace: a collection name plus the
 /// record's id within that collection.
 ///
@@ -287,6 +339,53 @@ pub struct SnapshotResponse {
     pub records: Vec<Record>,
 }
 
+/// One page of a snapshot that is read in pages (`GET /v1/snapshot?after=`).
+///
+/// A workspace can be far larger than one response ought to be. Read in
+/// pages it comes as the live records of the changefeed in `seq` order, a
+/// bounded amount at a time. The pages are not one instant: records can
+/// change while they are being read. What makes the result sound is the
+/// `cursor` of the **first** page, which was taken before any record was
+/// read. Every record a client ends up holding is at least as new as that
+/// position, so catching up from it through the changefeed, which also
+/// brings the deletions made meanwhile, leaves the client exactly where
+/// the server is.
+///
+/// A client therefore:
+///
+/// 1. asks for the page after `0` and keeps its `cursor` and `generation`;
+/// 2. while the page says `has_more` and its `next` is below that cursor,
+///    asks for the page after `next`, keeping the latest version of each
+///    record. A page with another `generation` means the workspace was
+///    replaced under way: start over;
+/// 3. unless the first page was the only one, applies the changefeed from
+///    the kept cursor to its end.
+///
+/// A first page that says `has_more: false` is the whole workspace, exact
+/// as of its `cursor`, and step 3 has nothing to do. A reply in the older
+/// single-response form ([`SnapshotResponse`]) reads as exactly that,
+/// since both of the fields it lacks default to "no more".
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotPage {
+    /// The workspace generation the page was read at.
+    pub generation: u64,
+    /// On the first page, the changefeed position to catch up from once
+    /// every page has been read. Later pages carry the position at the
+    /// time they were read, which a client has no use for.
+    pub cursor: u64,
+    /// The live records this page covers, in `seq` order. May be empty
+    /// while `has_more` is set (a stretch of the feed that held only
+    /// deletions).
+    pub records: Vec<Record>,
+    /// Whether the changefeed went on past `next` when the page was read.
+    #[serde(default)]
+    pub has_more: bool,
+    /// Where the next page starts: the value to pass as `after`.
+    #[serde(default)]
+    pub next: u64,
+}
+
 /// Live invalidation events. Events only signal; data always flows through
 /// the pull path, so missed or dropped events are recovered by the next
 /// signal, reconnect, or the periodic reconcile.
@@ -326,8 +425,10 @@ pub struct SyncMeta {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RecoveryKind {
-    /// The server validator refused these ops; they were unqueued so the
-    /// engine keeps flowing, and their full payload is preserved here.
+    /// The server validator refused these ops, or the client could not
+    /// send them at all (too large for any push, or nested too deep); they
+    /// were unqueued so the engine keeps flowing, and their full payload
+    /// is preserved here.
     Refused,
     /// The merge policy skipped these ops (e.g. a put lost to a tombstone).
     Skipped,
@@ -593,5 +694,99 @@ mod tests {
     fn keys_of_records_and_ops_agree() {
         let record = Record::tombstone("tasks", "t1", 1);
         assert_eq!(record.key(), put_op().key());
+    }
+
+    // ----- payload depth -----
+
+    /// A payload nested exactly `depth` levels, arrays and objects in
+    /// turn.
+    fn nested(depth: usize) -> Value {
+        // Built by moving, not with `json!`: the macro copies what it is
+        // given, one stack frame per level.
+        let mut value = json!("leaf");
+        for level in 0..depth {
+            value = if level % 2 == 0 {
+                Value::Array(vec![value])
+            } else {
+                Value::Object([("in".to_string(), value)].into_iter().collect())
+            };
+        }
+        value
+    }
+
+    #[test]
+    fn depth_counts_the_containers_around_the_innermost_value() {
+        for scalar in [json!(null), json!(7), json!("text"), json!(true)] {
+            assert!(!nests_deeper_than(&scalar, 0));
+        }
+        for empty in [json!({}), json!([])] {
+            assert!(nests_deeper_than(&empty, 0));
+            assert!(!nests_deeper_than(&empty, 1));
+        }
+        for depth in 1..=6 {
+            assert!(nests_deeper_than(&nested(depth), depth - 1));
+            assert!(!nests_deeper_than(&nested(depth), depth));
+        }
+        // The deepest branch decides, wherever it sits.
+        let lopsided = json!({ "a": 1, "b": [[["deep"]]], "c": { "d": 2 } });
+        assert!(nests_deeper_than(&lopsided, 3));
+        assert!(!nests_deeper_than(&lopsided, 4));
+    }
+
+    #[test]
+    fn a_value_nested_deeper_than_the_call_stack_is_still_measured() {
+        let abyss = nested(200_000);
+        assert!(nests_deeper_than(&abyss, MAX_PAYLOAD_DEPTH));
+        assert!(!nests_deeper_than(&abyss, 200_000));
+        // Dropping it would recurse once per level.
+        std::mem::forget(abyss);
+    }
+
+    #[test]
+    fn a_payload_at_the_depth_limit_can_be_read_back_from_every_envelope() {
+        // The point of the limit: whatever carries a conforming payload
+        // can be parsed again, as text, by the same JSON library.
+        let data = nested(MAX_PAYLOAD_DEPTH);
+        let op = Operation {
+            data: Some(data.clone()),
+            ..put_op()
+        };
+        let record = Record {
+            collection: "tasks".into(),
+            id: "t1".into(),
+            data,
+            updated_at: 1024,
+            deleted: false,
+            seq: 1,
+        };
+
+        fn survives<T: Serialize + serde::de::DeserializeOwned>(value: &T) {
+            let text = serde_json::to_string(value).unwrap();
+            let read_back: T = serde_json::from_str(&text).expect("parses");
+            assert_eq!(serde_json::to_string(&read_back).unwrap(), text);
+        }
+        survives(&PushRequest {
+            client_id: "c".into(),
+            generation: 1,
+            ops: vec![op.clone()],
+        });
+        survives(&PullResponse {
+            generation: 1,
+            changes: vec![record.clone()],
+            cursor: 1,
+            has_more: false,
+        });
+        survives(&SnapshotResponse {
+            generation: 1,
+            cursor: 1,
+            records: vec![record.clone()],
+        });
+        survives(&RecoveryEntry {
+            at_ms: 1,
+            kind: RecoveryKind::RestoreReplay,
+            reason: None,
+            ops: vec![op],
+            replaced: vec![record],
+        });
     }
 }

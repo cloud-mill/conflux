@@ -38,13 +38,13 @@
 //! ```
 
 use conflux_core::hlc::{system_now_ms, Hlc};
-use conflux_core::merge::field_lww_merge;
+use conflux_core::merge::field_lww_merge_at;
 use conflux_core::types::{OpKind, Operation, Record};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::time::Duration;
 
-// ----- validation -----------------------------------------------------------
+// ----- validation -----
 
 /// Decides whether an op is acceptable at all. A refusal is terminal for
 /// the op (the client archives it into its recovery log), so validators
@@ -237,7 +237,7 @@ impl<A: Validator, B: Validator> Validator for (A, B) {
     }
 }
 
-// ----- merging --------------------------------------------------------------
+// ----- merging -----
 
 /// What a merge policy decided for one incoming op.
 #[derive(Clone, Debug, PartialEq)]
@@ -266,6 +266,13 @@ pub trait MergePolicy: Send + Sync + 'static {
     /// `existing` is the record's current version, tombstones included
     /// (`None` if the id has never been written); `incoming` has already
     /// passed validation.
+    ///
+    /// Do not read anything into `existing.seq`. A push decides all its
+    /// ops before it stores any, so when two ops of one push touch the
+    /// same record, the second is merged against the version the first
+    /// produced, which has no changefeed position yet: its `seq` is 0.
+    /// Every other field is what will be stored. A version that came from
+    /// the store carries its real seq, which is never 0.
     fn merge(&self, existing: Option<&Record>, incoming: &Operation) -> MergeOutcome;
 }
 
@@ -351,6 +358,14 @@ impl MergePolicy for Lww {
 /// A field-merged put is never skipped for being old: every field is
 /// judged by its own clock, so an op whose record-level stamp is behind
 /// can still contribute the fields it changed most recently.
+///
+/// When only one of the two versions carries clocks, the other is taken
+/// for what it is, a whole-record write made at its `updated_at`, and that
+/// stamp is the clock of each of its fields. A collection can therefore be
+/// moved to field merging while records, and replicas, from before the
+/// move are still around: a put without clocks wins the fields it is newer
+/// for and loses the rest, and a field that a clocked put merely carried
+/// along never overwrites a newer value.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FieldLww {
     /// Used when neither version carries `_f` clocks (or a payload is not
@@ -372,7 +387,8 @@ impl MergePolicy for FieldLww {
                     };
                 }
                 let incoming_data = incoming.data.as_ref().unwrap_or(&Value::Null);
-                match field_lww_merge(&e.data, incoming_data) {
+                match field_lww_merge_at(&e.data, e.updated_at, incoming_data, incoming.updated_at)
+                {
                     Some(merged) => MergeOutcome::Apply {
                         data: merged,
                         updated_at: e.updated_at.max(incoming.updated_at),
@@ -440,7 +456,7 @@ mod tests {
         matches!(outcome, MergeOutcome::Skip { reason } if reason.contains(why))
     }
 
-    // ----- validation -------------------------------------------------------
+    // ----- validation -----
 
     #[test]
     fn the_basic_validator_accepts_ordinary_ops() {
@@ -565,7 +581,7 @@ mod tests {
         assert_eq!(v.validate(&delete(1)), Ok(()));
     }
 
-    // ----- merging ----------------------------------------------------------
+    // ----- merging -----
 
     #[test]
     fn every_policy_stores_a_put_to_a_new_id_as_sent() {
@@ -714,17 +730,86 @@ mod tests {
     }
 
     #[test]
-    fn clocks_on_one_side_are_enough_to_merge() {
-        // A collection adopting field clocks: the stored row predates them.
-        // The clocked field is taken from the op, the rest is kept, and the
-        // op is not skipped although its record-level stamp is older.
+    fn a_row_without_clocks_is_a_whole_record_write_at_its_stamp() {
+        // A collection adopting field clocks: the stored row predates them,
+        // so each of its fields is exactly as old as the row.
+        let policy = FieldLww::default();
         let unclocked = row(json!({ "title": "before", "done": false }), 5);
-        let incoming = put(json!({ "title": "after", "_f": { "title": 4 } }), 4);
+
+        // A field edited after the row was written wins. What the row
+        // keeps is clocked with the row's stamp from here on.
+        let newer = put(json!({ "title": "after", "_f": { "title": 6 } }), 6);
         assert_eq!(
-            FieldLww::default().merge(Some(&unclocked), &incoming),
+            policy.merge(Some(&unclocked), &newer),
             applied(
-                json!({ "title": "after", "done": false, "_f": { "title": 4 } }),
+                json!({ "title": "after", "done": false, "_f": { "title": 6, "done": 5 } }),
+                6
+            )
+        );
+
+        // A field edited before it loses. The op is still applied, not
+        // skipped: its other fields are judged on their own.
+        let older = put(json!({ "title": "after", "_f": { "title": 4 } }), 4);
+        assert_eq!(
+            policy.merge(Some(&unclocked), &older),
+            applied(
+                json!({ "title": "before", "done": false, "_f": { "title": 5, "done": 5 } }),
                 5
+            )
+        );
+
+        // A field the op only carried along has the clock of the copy its
+        // replica held, and never beats a row written since.
+        let carried = put(
+            json!({ "title": "after", "done": true, "_f": { "title": 6, "done": 3 } }),
+            6,
+        );
+        assert_eq!(
+            policy.merge(Some(&unclocked), &carried),
+            applied(
+                json!({ "title": "after", "done": false, "_f": { "title": 6, "done": 5 } }),
+                6
+            )
+        );
+    }
+
+    #[test]
+    fn a_put_without_clocks_is_a_whole_record_write_too() {
+        // A replica that does not field-merge the collection writes to a
+        // row that has clocks. Its put replaces what it is newer than, and
+        // that includes fields it does not have.
+        let policy = FieldLww::default();
+        let clocked = row(
+            json!({ "title": "t", "done": true, "_f": { "title": 4, "done": 8 } }),
+            8,
+        );
+
+        let plain = put(json!({ "title": "plain", "done": false }), 6);
+        assert_eq!(
+            policy.merge(Some(&clocked), &plain),
+            applied(
+                json!({ "title": "plain", "done": true, "_f": { "title": 6, "done": 8 } }),
+                8
+            )
+        );
+
+        let without_title = put(json!({ "done": false }), 9);
+        assert_eq!(
+            policy.merge(Some(&clocked), &without_title),
+            applied(json!({ "done": false, "_f": { "title": 9, "done": 9 } }), 9)
+        );
+
+        // Older than every field the row has a clock for: those stay. A
+        // field the row has never heard of is taken, at the put's stamp.
+        let stale = put(json!({ "title": "stale", "extra": 1 }), 3);
+        assert_eq!(
+            policy.merge(Some(&clocked), &stale),
+            applied(
+                json!({
+                    "title": "t", "done": true, "extra": 1,
+                    "_f": { "title": 4, "done": 8, "extra": 3 }
+                }),
+                8
             )
         );
     }

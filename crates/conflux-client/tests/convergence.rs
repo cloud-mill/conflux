@@ -13,7 +13,7 @@
 mod common;
 
 use common::*;
-use conflux_client::{EngineConfig, SyncStatus};
+use conflux_client::{EngineConfig, Patch, SyncStatus};
 use conflux_core::resolver::FieldLwwResolve;
 use conflux_core::types::Record;
 use conflux_server::{
@@ -55,6 +55,12 @@ async fn random_run(policy_name: &str, policy: impl MergePolicy, field_merge: bo
     if field_merge {
         config.field_merged.insert("items".to_string());
     }
+    if seed % 2 == 1 {
+        // Room for two or three of these ops in a request: every other
+        // run delivers its backlogs in several pushes, with whatever the
+        // run does next landing between them.
+        config.push_bytes = 500;
+    }
 
     let mut replicas = Vec::new();
     for wall_ms in [1_000_000, 1_000_050, 2_000_000] {
@@ -74,12 +80,25 @@ async fn random_run(policy_name: &str, policy: impl MergePolicy, field_merge: bo
         let id = format!("r{}", rng.below(8));
         match rng.below(100) {
             // Edit: sometimes both fields, sometimes one (a field removal).
-            0..=44 => {
+            0..=29 => {
                 let mut data = json!({ "title": format!("t{}", rng.below(5)) });
                 if rng.below(3) > 0 {
                     data["n"] = json!(rng.below(3));
                 }
                 replica.sync.put("items", id, data).await.unwrap();
+            }
+            // Field-level edit: set a field, take one away, or both. Often
+            // aimed at a record this replica does not hold, or at a value
+            // that is already there; either must leave no trace.
+            30..=44 => {
+                let title = json!(format!("t{}", rng.below(5)));
+                let patch = match rng.below(4) {
+                    0 => Patch::new().set("title", title),
+                    1 => Patch::new().set("n", json!(rng.below(3))),
+                    2 => Patch::new().remove("n"),
+                    _ => Patch::new().set("title", title).remove("n"),
+                };
+                replica.sync.patch("items", id, patch).await.unwrap();
             }
             45..=54 => replica.sync.delete("items", id).await.unwrap(),
             // Outage or recovery.

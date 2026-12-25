@@ -12,7 +12,8 @@ use crate::store::ServerStore;
 use async_trait::async_trait;
 use conflux_core::transport::{EventStream, Transport, TransportError};
 use conflux_core::types::{
-    PullRequest, PullResponse, PushRequest, PushResponse, RemoteEvent, SnapshotResponse,
+    PullRequest, PullResponse, PushRequest, PushResponse, RemoteEvent, SnapshotPage,
+    SnapshotResponse,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -102,6 +103,14 @@ impl<S: ServerStore> Transport for LoopbackTransport<S> {
         self.check_online()?;
         self.core
             .snapshot(&self.workspace)
+            .await
+            .map_err(|e| TransportError::Unavailable(e.to_string()))
+    }
+
+    async fn snapshot_page(&self, after: u64) -> Result<SnapshotPage, TransportError> {
+        self.check_online()?;
+        self.core
+            .snapshot_page(&self.workspace, after)
             .await
             .map_err(|e| TransportError::Unavailable(e.to_string()))
     }

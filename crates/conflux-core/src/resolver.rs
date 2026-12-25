@@ -38,7 +38,7 @@
 //! }
 //! ```
 
-use crate::merge::field_lww_merge;
+use crate::merge::field_lww_merge_at;
 use crate::types::Record;
 use serde_json::Value;
 
@@ -132,7 +132,12 @@ impl Resolver for FieldLwwResolve {
         // is pushed the remote row will be the stored one, so merging
         // "local into remote" here predicts the server's result, ties
         // included.
-        match field_lww_merge(&remote.data, &local.data) {
+        match field_lww_merge_at(
+            &remote.data,
+            remote.updated_at,
+            &local.data,
+            local.updated_at,
+        ) {
             Some(data) => Resolution::Merge {
                 data,
                 updated_at: local.updated_at.max(remote.updated_at),
@@ -204,7 +209,7 @@ mod tests {
         assert_eq!(data["a"], "local");
         assert_eq!(
             Some(data),
-            field_lww_merge(&remote.data, &local.data),
+            field_lww_merge_at(&remote.data, 7, &local.data, 7),
             "resolver and server-side merge must be the same function call"
         );
     }

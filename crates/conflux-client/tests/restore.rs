@@ -74,6 +74,68 @@ async fn a_replay_archives_the_restored_rows_it_overwrites() {
     assert_eq!(entry.replaced[0].data, json!({ "title": "as backed up" }));
 }
 
+/// The entry is the only record of the versions a replay overwrites. If it
+/// cannot be written the replay must wait: adopting anyway would write the
+/// offline edits over the restored rows and leave no trace of them.
+#[tokio::test(start_paused = true)]
+async fn a_replay_that_cannot_be_archived_waits_and_overwrites_nothing() {
+    let core = server();
+    let a = client(&core, 1_000_000).await;
+    a.sync
+        .put("tasks", "t1", json!({ "title": "as backed up" }))
+        .await
+        .unwrap();
+    a.settle().await;
+    let (backup, _) = core.store().snapshot(WS).await.unwrap();
+
+    a.go_offline();
+    a.sync
+        .put("tasks", "t1", json!({ "title": "edited offline" }))
+        .await
+        .unwrap();
+    assert_eq!(core.restore(WS, backup).await.unwrap(), 2, "generation 2");
+
+    a.store.fail_recovery(true);
+    a.go_online();
+    a.sync.sync_now().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    // The restored row is intact, and the edit is still queued under the
+    // generation it was made in, shown locally, with nothing archived.
+    assert_eq!(
+        server_data(&core, "tasks", "t1").await,
+        Some(json!({ "title": "as backed up" }))
+    );
+    let queued = a.outbox().await;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].op.generation, 1);
+    assert_eq!(
+        a.data("tasks", "t1").await,
+        Some(json!({ "title": "edited offline" }))
+    );
+    assert!(matches!(
+        a.sync.status(),
+        SyncStatus::Offline { pending: 1 }
+    ));
+
+    // With the log writable again the adoption goes through, paper trail
+    // included.
+    a.store.fail_recovery(false);
+    wait_until!("the replay to land", a.sync.status() == SyncStatus::Synced);
+    assert_eq!(
+        server_data(&core, "tasks", "t1").await,
+        Some(json!({ "title": "edited offline" }))
+    );
+    let recovery = a.sync.recovery().await.unwrap();
+    assert_eq!(recovery.len(), 1);
+    assert_eq!(recovery[0].kind, RecoveryKind::RestoreReplay);
+    assert_eq!(recovery[0].replaced.len(), 1);
+    assert_eq!(
+        recovery[0].replaced[0].data,
+        json!({ "title": "as backed up" })
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_op_already_sent_before_the_restore_is_rebased_and_replayed() {
     let core = server();

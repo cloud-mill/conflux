@@ -32,6 +32,44 @@
 //! which knows what is safe to resend. Redirects are followed by `reqwest`
 //! as usual.
 //!
+//! A `413` (request body too large) is one of the "other" statuses on
+//! purpose. A proxy can answer it as easily as the server, so it is no
+//! ground for dropping or reshaping queued work. The engine avoids it
+//! instead of reacting to it: it keeps every push within
+//! `EngineConfig::push_bytes`, which a deployment sets at or below the
+//! smallest body limit on the way to the server.
+//!
+//! # Snapshots
+//!
+//! A workspace can be far larger than one response ought to be, so it is
+//! read in pages of about 1 MiB: [`Transport::snapshot_page`] is one
+//! `GET /v1/snapshot?after=`. The engine asks for the pages one at a time
+//! and hands each to its store as it arrives, so a replica whose store has
+//! a staging area (both built-in stores do) never holds more than a page
+//! in memory, however large the workspace.
+//!
+//! [`Transport::snapshot`] is the same reading done here, with the pages
+//! gathered in memory and returned whole. The engine falls back to it for
+//! a store without a staging area. The procedure is
+//! [`SnapshotWalk`]'s:
+//!
+//! 1. The first page carries the position the workspace stood at before
+//!    any record was read.
+//! 2. The pages are read up to that position. Records change meanwhile,
+//!    so the pages are not one moment, but nothing in them is older than
+//!    that position.
+//! 3. The changes made since that position are read from `/v1/changes`
+//!    and applied on top, deletions included, which brings the whole to
+//!    one moment: the end of the changefeed.
+//!
+//! If the workspace is replaced on the way (a restore), the reading starts
+//! over, three times at most. A workspace that fits one page takes one
+//! request and no catching up. A server older than paging answers the
+//! first request with the entire workspace, which reads as exactly that
+//! case. The requests are made one after another and each has the full
+//! request timeout, so a snapshot fails as a whole when one of them does,
+//! and the engine asks again later.
+//!
 //! # Timeouts
 //!
 //! The built-in client allows 10 seconds to connect and 120 seconds per
@@ -58,13 +96,25 @@
 #![warn(missing_docs)]
 
 use async_trait::async_trait;
+use conflux_core::snapshot::{SnapshotStep, SnapshotWalk, Taken};
 use conflux_core::transport::{EventStream, Transport, TransportError};
 use conflux_core::types::{
-    PullRequest, PullResponse, PushRequest, PushResponse, RemoteEvent, SnapshotResponse,
+    PullRequest, PullResponse, PushRequest, PushResponse, Record, RecordKey, RemoteEvent,
+    SnapshotPage, SnapshotResponse,
 };
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
 use std::time::Duration;
+
+/// How often a snapshot is read from the start before giving up, when the
+/// workspace is replaced while it is being read.
+const SNAPSHOT_ATTEMPTS: usize = 3;
+
+/// The `limit` of the reads that bring a gathered snapshot up to the
+/// present. The server ends a page at about 1 MiB whatever is asked.
+const CATCH_UP_LIMIT: u32 = 1_000;
 
 /// A [`Transport`] over the reference HTTP API. Cheap to construct; holds
 /// a connection pool, so build one per engine and let it live as long.
@@ -143,6 +193,71 @@ impl HttpTransport {
         req
     }
 
+    /// One reading of the snapshot, page by page, gathered in memory.
+    /// `None` if the workspace was replaced on the way, which makes what
+    /// was read so far worthless.
+    async fn gathered_snapshot(&self) -> Result<Option<SnapshotResponse>, TransportError> {
+        let first = self.snapshot_page(0).await?;
+        let mut walk = SnapshotWalk::new(&first);
+        if walk.next_step().is_none() {
+            // The whole workspace in one page. This is also what a server
+            // older than paging answers, whatever the size.
+            return Ok(Some(SnapshotResponse {
+                generation: first.generation,
+                cursor: first.cursor,
+                records: first.records,
+            }));
+        }
+
+        let mut records: HashMap<RecordKey, Record> = HashMap::new();
+        // The newest version of each record wins and a deletion removes
+        // it. Versions arrive oldest first; the check on `seq` is against
+        // a server that sends them otherwise.
+        let mut keep = |record: Record| match records.entry(record.key()) {
+            Entry::Occupied(mut held) if held.get().seq <= record.seq => {
+                if record.deleted {
+                    held.remove();
+                } else {
+                    held.insert(record);
+                }
+            }
+            Entry::Occupied(_) => {}
+            Entry::Vacant(_) if record.deleted => {}
+            Entry::Vacant(free) => {
+                free.insert(record);
+            }
+        };
+        first.records.into_iter().for_each(&mut keep);
+        while let Some(step) = walk.next_step() {
+            let (taken, batch) = match step {
+                SnapshotStep::Page { after } => {
+                    let page = self.snapshot_page(after).await?;
+                    (walk.page(&page)?, page.records)
+                }
+                SnapshotStep::Changes { since } => {
+                    let request = PullRequest {
+                        since,
+                        limit: CATCH_UP_LIMIT,
+                    };
+                    let changes = self.pull(request).await?;
+                    (walk.changes(&changes), changes.changes)
+                }
+            };
+            match taken {
+                Taken::Keep => batch.into_iter().for_each(&mut keep),
+                Taken::StartOver => return Ok(None),
+            }
+        }
+
+        let mut records: Vec<Record> = records.into_values().collect();
+        records.sort_unstable_by_key(|record| record.seq);
+        Ok(Some(SnapshotResponse {
+            generation: walk.generation(),
+            cursor: walk.cursor(),
+            records,
+        }))
+    }
+
     /// Turn a response (or the failure to get one) into the engine's
     /// vocabulary. See the table in the crate docs.
     async fn handle<T: serde::de::DeserializeOwned>(
@@ -198,9 +313,23 @@ impl Transport for HttpTransport {
         Self::handle(resp).await
     }
 
+    /// Reads the snapshot in pages and returns the whole of it, gathered
+    /// in memory. See the crate docs ("Snapshots") for the procedure.
     async fn snapshot(&self) -> Result<SnapshotResponse, TransportError> {
+        for _ in 0..SNAPSHOT_ATTEMPTS {
+            if let Some(snapshot) = self.gathered_snapshot().await? {
+                return Ok(snapshot);
+            }
+        }
+        Err(TransportError::Unavailable(
+            "the workspace was replaced each time its snapshot was being read".into(),
+        ))
+    }
+
+    async fn snapshot_page(&self, after: u64) -> Result<SnapshotPage, TransportError> {
         let resp = self
             .request(reqwest::Method::GET, "/v1/snapshot")
+            .query(&[("after", after)])
             .send()
             .await;
         Self::handle(resp).await

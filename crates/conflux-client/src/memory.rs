@@ -20,6 +20,9 @@ struct Inner {
     /// tombstones and of ops that have since left the outbox.
     max_stamp: u64,
     repair_pending: bool,
+    /// A snapshot that is arriving page by page, out of sight until it
+    /// takes the place of `records`. `None` when none has been begun.
+    staging: Option<HashMap<RecordKey, Record>>,
 }
 
 /// In-memory store. Share it by wrapping it in an `Arc` (see
@@ -30,6 +33,11 @@ struct Inner {
 /// trivially atomic. Nothing survives the process: a restart is a fresh
 /// replica with a new client id, and anything still queued is lost. Use
 /// `conflux-sqlite` when that matters.
+///
+/// It has a staging area for snapshots like any durable store, so an
+/// engine running on it takes a large snapshot in page by page, the way
+/// it would on disk. That keeps the two stores alike under test; it saves
+/// no memory here, where the staging area is memory too.
 ///
 /// ```
 /// use conflux_client::core::LocalStore;
@@ -64,6 +72,7 @@ impl MemoryStore {
                 },
                 max_stamp: 0,
                 repair_pending: false,
+                staging: None,
             }),
         }
     }
@@ -281,6 +290,57 @@ impl LocalStore for MemoryStore {
         self.lock().repair_pending = pending;
         Ok(())
     }
+
+    // A store in memory gains no room by staging. It does it all the same,
+    // as the reference for the contract and so that tests of the engine
+    // run the path a durable store takes.
+
+    async fn begin_staged_snapshot(&self) -> Result<bool, StoreError> {
+        self.lock().staging = Some(HashMap::new());
+        Ok(true)
+    }
+
+    async fn stage_snapshot(&self, records: &[Record]) -> Result<(), StoreError> {
+        let mut inner = self.lock();
+        for record in records {
+            inner.note_stamp(record.updated_at);
+        }
+        let staging = inner.staging.as_mut().ok_or_else(nothing_staged)?;
+        for record in records {
+            if record.deleted {
+                staging.remove(&record.key());
+            } else {
+                staging.insert(record.key(), record.clone());
+            }
+        }
+        Ok(())
+    }
+
+    async fn staged_record(
+        &self,
+        collection: &str,
+        id: &str,
+    ) -> Result<Option<Record>, StoreError> {
+        let inner = self.lock();
+        let staging = inner.staging.as_ref().ok_or_else(nothing_staged)?;
+        Ok(staging.get(&RecordKey::new(collection, id)).cloned())
+    }
+
+    async fn replace_with_staged_snapshot(
+        &self,
+        generation: u64,
+        cursor: u64,
+    ) -> Result<(), StoreError> {
+        let mut inner = self.lock();
+        inner.records = inner.staging.take().ok_or_else(nothing_staged)?;
+        inner.meta.generation = generation;
+        inner.meta.since = cursor;
+        Ok(())
+    }
+}
+
+fn nothing_staged() -> StoreError {
+    StoreError::Backend("no snapshot is being staged".into())
 }
 
 /// The ids of a batch as a set, so walking the outbox against a batch is

@@ -3,9 +3,9 @@
 //! Whole-record LWW loses data when two replicas edit *different fields* of
 //! the same record concurrently. Field-wise merge fixes that with one
 //! convention: an object payload may carry a `_f` map of per-field HLC
-//! clocks (field name to the stamp of its last change). Records without
-//! `_f` are untouched by this module, so the convention is opt-in per
-//! collection.
+//! clocks (field name to the stamp of its last change). Two payloads
+//! without `_f` are left to the whole-record policy, so the convention is
+//! opt-in per collection.
 //!
 //! The same pure function serves both sides: the server's
 //! field-merge policy and the client's field-merge resolver, so a merge
@@ -24,6 +24,16 @@
 //! - **Removal is an edit.** A clock with no value records that the field
 //!   was removed at that time, so a removal can win or lose like any write.
 //!   Removed-field clocks are kept forever (they are the field's tombstone).
+//! - **A payload without clocks is a whole-record write.** It was written
+//!   in one piece at its version's stamp, so that stamp is the clock of
+//!   every field in it, and of the absence of every field not in it. The
+//!   functions that are told the stamps ([`field_lww_merge_at`],
+//!   [`stamp_field_clocks_at`]) read it that way, which is what keeps a
+//!   collection sound while some of its records, or some of its replicas,
+//!   do not use clocks yet: a field one replica merely carried along never
+//!   beats a newer write of that field, clocked or not. The functions
+//!   without stamps cannot know when such a payload was written and treat
+//!   its fields as never clocked.
 //!
 //! ```
 //! use conflux_core::merge::{field_lww_merge, stamp_field_clocks};
@@ -53,6 +63,11 @@ use std::collections::BTreeMap;
 /// The payload key holding per-field clocks.
 pub const FIELD_CLOCKS_KEY: &str = "_f";
 
+/// The clock of a field that a write carried along without changing, when
+/// nothing says when the field was last written. Lower than any real stamp,
+/// so the field loses to every write that did change it.
+const UNSTAMPED: u64 = 0;
+
 /// The `_f` map of an object payload. Entries that are not unsigned
 /// integers are dropped rather than rejected: a malformed clock degrades
 /// that one field to "unclocked" instead of failing the whole merge.
@@ -76,7 +91,63 @@ fn clocks_of(obj: &Map<String, Value>) -> BTreeMap<String, u64> {
 ///
 /// Returns `None` when either payload is not an object or neither carries
 /// `_f` clocks; callers should fall back to whole-record policy.
+///
+/// This form knows the payloads only. When the stamps of the two versions
+/// are at hand, use [`field_lww_merge_at`], which can also place a payload
+/// that has no clocks.
 pub fn field_lww_merge(existing: &Value, incoming: &Value) -> Option<Value> {
+    merge_fields(existing, None, incoming, None)
+}
+
+/// [`field_lww_merge`] for two versions whose stamps are known: `existing`
+/// was written at `existing_at` and `incoming` at `incoming_at` (the
+/// `updated_at` of the record and of the op).
+///
+/// The difference is in how a payload without clocks is read. It is a
+/// whole-record write, so each of its fields, and the absence of every
+/// field it does not have, carries the stamp of its version. A field that
+/// `incoming` only carried along therefore loses to a newer `existing`
+/// written without clocks, and a newer whole-record write replaces older
+/// clocked fields, where the form without stamps would let whichever side
+/// has a clock win. The result names a clock for every field it compared,
+/// so it is read the same way from then on.
+///
+/// Returns `None` in the same cases, and for two payloads that both carry
+/// clocks the two forms agree.
+///
+/// ```
+/// use conflux_core::merge::field_lww_merge_at;
+/// use serde_json::json;
+///
+/// // Stored at time 30 by a replica that does not use clocks.
+/// let existing = json!({ "title": "base", "note": "newer" });
+/// // A replica that last saw the record as of time 10 retitles it at 40.
+/// // It did not touch `note`, which keeps the clock of what it had seen.
+/// let incoming = json!({ "title": "mine", "note": "older", "_f": { "title": 40, "note": 10 } });
+///
+/// let merged = field_lww_merge_at(&existing, 30, &incoming, 40).unwrap();
+/// assert_eq!(
+///     merged,
+///     json!({ "title": "mine", "note": "newer", "_f": { "title": 40, "note": 30 } })
+/// );
+/// ```
+pub fn field_lww_merge_at(
+    existing: &Value,
+    existing_at: u64,
+    incoming: &Value,
+    incoming_at: u64,
+) -> Option<Value> {
+    merge_fields(existing, Some(existing_at), incoming, Some(incoming_at))
+}
+
+/// The merge behind both public forms. A stamp is `None` when the caller
+/// does not know when that version was written.
+fn merge_fields(
+    existing: &Value,
+    existing_at: Option<u64>,
+    incoming: &Value,
+    incoming_at: Option<u64>,
+) -> Option<Value> {
     let (Value::Object(e), Value::Object(i)) = (existing, incoming) else {
         return None;
     };
@@ -85,6 +156,12 @@ pub fn field_lww_merge(existing: &Value, incoming: &Value) -> Option<Value> {
     if e_clocks.is_empty() && i_clocks.is_empty() {
         return None;
     }
+    // A side without clocks was written whole, at its version's stamp.
+    // That stamp then stands in for the clock of every field, present or
+    // not. (A side with some clocks gets no such stand-in: a field it does
+    // not name stays unclocked.)
+    let e_whole = existing_at.filter(|_| e_clocks.is_empty());
+    let i_whole = incoming_at.filter(|_| i_clocks.is_empty());
 
     let mut merged = Map::new();
     let mut merged_clocks: BTreeMap<String, u64> = BTreeMap::new();
@@ -102,8 +179,8 @@ pub fn field_lww_merge(existing: &Value, incoming: &Value) -> Option<Value> {
     fields.dedup();
 
     for field in fields {
-        let ec = e_clocks.get(field).copied();
-        let ic = i_clocks.get(field).copied();
+        let ec = e_clocks.get(field).copied().or(e_whole);
+        let ic = i_clocks.get(field).copied().or(i_whole);
         let (value, clock) = match (ec, ic) {
             // Both sides have a clock: newer wins; ties go to incoming.
             (Some(ec), Some(ic)) => {
@@ -152,6 +229,15 @@ pub fn field_lww_merge(existing: &Value, incoming: &Value) -> Option<Value> {
 /// it. With no previous version, every field is stamped `now`. No-op when
 /// `next` is not an object.
 ///
+/// An unchanged field that had no clock before (the previous version was
+/// written without `_f`, as every record is until its collection is field
+/// merged) gets clock 0. This write did not touch the field, so it must not
+/// look like an edit of it: any stamped write to that field, from any
+/// replica, wins over a 0. Stamping it `now` instead would let the first
+/// edit of one field quietly revert a concurrent edit of another.
+/// [`stamp_field_clocks_at`] does better than 0 when it is told the stamp
+/// of the previous version.
+///
 /// Any `_f` map already present in `next` is replaced: clocks are derived
 /// from the diff against `previous`, never taken from the caller.
 ///
@@ -165,6 +251,40 @@ pub fn field_lww_merge(existing: &Value, incoming: &Value) -> Option<Value> {
 /// assert_eq!(next, json!({ "title": "b", "_f": { "title": 9, "note": 9 } }));
 /// ```
 pub fn stamp_field_clocks(previous: Option<&Value>, next: &mut Value, now: u64) {
+    stamp_fields(previous, None, next, now);
+}
+
+/// [`stamp_field_clocks`] against a previous version whose stamp is known:
+/// `previous` is the payload and the `updated_at` of the record the write
+/// replaces.
+///
+/// The stamp matters when the previous payload carries no clocks. It was
+/// then written whole at that stamp, which is exactly how old every field
+/// of it is, so an unchanged field inherits that stamp where the form
+/// without it has to fall back on 0. Two things follow that 0 cannot give:
+/// an edit this replica made earlier, before clocks were in use, still
+/// outranks older versions of that field when the two writes travel as
+/// one; and a field merely carried along is outranked by any later write
+/// of it, with or without clocks.
+///
+/// ```
+/// use conflux_core::merge::stamp_field_clocks_at;
+/// use serde_json::json;
+///
+/// // Written without clocks at time 7.
+/// let previous = json!({ "title": "a", "note": "n" });
+/// let mut next = json!({ "title": "b", "note": "n" });
+/// stamp_field_clocks_at(Some((&previous, 7)), &mut next, 9);
+/// assert_eq!(next["_f"], json!({ "title": 9, "note": 7 }));
+/// ```
+pub fn stamp_field_clocks_at(previous: Option<(&Value, u64)>, next: &mut Value, now: u64) {
+    let (previous, previous_at) = previous.unzip();
+    stamp_fields(previous, previous_at, next, now);
+}
+
+/// The stamping behind both public forms. `previous_at` is `None` when the
+/// caller does not know when the previous version was written.
+fn stamp_fields(previous: Option<&Value>, previous_at: Option<u64>, next: &mut Value, now: u64) {
     let Value::Object(next_obj) = next else {
         return;
     };
@@ -173,6 +293,12 @@ pub fn stamp_field_clocks(previous: Option<&Value>, next: &mut Value, now: u64) 
         _ => None,
     };
     let prev_clocks = prev_obj.map(clocks_of).unwrap_or_default();
+    // What an unchanged field without a clock inherits. A previous version
+    // with no clocks at all was written whole at its stamp; one that has
+    // clocks for some fields says nothing about the others.
+    let unclocked = previous_at
+        .filter(|_| prev_clocks.is_empty())
+        .unwrap_or(UNSTAMPED);
 
     let mut clocks: BTreeMap<String, u64> = BTreeMap::new();
     for (field, value) in next_obj.iter() {
@@ -181,9 +307,11 @@ pub fn stamp_field_clocks(previous: Option<&Value>, next: &mut Value, now: u64) 
         }
         let unchanged = prev_obj.is_some_and(|p| p.get(field) == Some(value));
         if unchanged {
+            // No previous clock means nobody has stamped this field yet,
+            // and this write is not the one to claim it.
             clocks.insert(
                 field.clone(),
-                prev_clocks.get(field).copied().unwrap_or(now),
+                prev_clocks.get(field).copied().unwrap_or(unclocked),
             );
         } else {
             clocks.insert(field.clone(), now);
@@ -280,7 +408,7 @@ mod tests {
         assert_eq!(next["_f"]["b"], 10);
     }
 
-    // ----- field_lww_merge: the decision table --------------------------
+    // ----- field_lww_merge: the decision table -----
 
     #[test]
     fn equal_clocks_go_to_incoming() {
@@ -419,7 +547,7 @@ mod tests {
         }
     }
 
-    // ----- stamp_field_clocks -------------------------------------------
+    // ----- stamp_field_clocks -----
 
     #[test]
     fn stamping_leaves_non_objects_alone() {
@@ -443,16 +571,219 @@ mod tests {
 
     #[test]
     fn stamping_against_an_unclocked_or_non_object_previous() {
-        // Previous exists but has no clocks: unchanged fields have nothing
-        // to carry forward, so they are stamped now.
+        // Previous exists but has no clocks: the field this write changed
+        // is stamped now, and the one it merely carried along is not
+        // claimed as an edit.
         let mut next = json!({"a": 1, "b": 2});
         stamp_field_clocks(Some(&json!({"a": 1, "b": 0})), &mut next, 8);
-        assert_eq!(next["_f"], json!({"a": 8, "b": 8}));
+        assert_eq!(next["_f"], json!({"a": 0, "b": 8}));
+
+        // A previous version with clocks for some fields only: the same
+        // rule, field by field.
+        let mut next = json!({"a": 1, "b": 2, "c": 3});
+        stamp_field_clocks(
+            Some(&json!({"a": 1, "b": 2, "c": 3, "_f": {"a": 5}})),
+            &mut next,
+            8,
+        );
+        assert_eq!(next["_f"], json!({"a": 5, "b": 0, "c": 0}));
 
         // Previous is not an object: same as no previous at all.
         let mut next = json!({"a": 1});
         stamp_field_clocks(Some(&json!("legacy")), &mut next, 8);
         assert_eq!(next["_f"], json!({"a": 8}));
+    }
+
+    #[test]
+    fn first_edits_of_different_fields_of_an_unclocked_record_both_survive() {
+        // The record predates field merging: no `_f`. Two replicas each
+        // change one field of it, concurrently. Neither write may claim
+        // the field it did not touch, whichever arrives first.
+        let base = json!({"title": "base", "status": "open", "note": "n"});
+        let mut retitled = json!({"title": "new", "status": "open", "note": "n"});
+        stamp_field_clocks(Some(&base), &mut retitled, 20);
+        let mut closed = json!({"title": "base", "status": "done", "note": "n"});
+        stamp_field_clocks(Some(&base), &mut closed, 21);
+
+        let expected = json!({
+            "title": "new", "status": "done", "note": "n",
+            "_f": {"title": 20, "status": 21, "note": 0}
+        });
+        for [first, second] in [[&retitled, &closed], [&closed, &retitled]] {
+            // The server holds the unclocked record and merges each write
+            // into it as it arrives.
+            let after_first = field_lww_merge(&base, first).expect("merges");
+            let merged = field_lww_merge(&after_first, second).expect("merges");
+            assert_eq!(merged, expected);
+        }
+    }
+
+    // ----- versions whose stamps are known -----
+
+    #[test]
+    fn stamping_against_a_version_without_clocks_inherits_its_stamp() {
+        // The previous version was written whole at 7. The field this
+        // write changes is stamped now; the one it carries along is as old
+        // as that version, and the one it drops is removed now.
+        let previous = json!({"a": 1, "b": 0, "gone": true});
+        let mut next = json!({"a": 1, "b": 2});
+        stamp_field_clocks_at(Some((&previous, 7)), &mut next, 9);
+        assert_eq!(next["_f"], json!({"a": 7, "b": 9, "gone": 9}));
+
+        // A version that has clocks is read by them alone. Its stamp says
+        // nothing about a field they leave out, which stays unclaimed.
+        let previous = json!({"a": 1, "b": 2, "c": 3, "_f": {"a": 5}});
+        let mut next = json!({"a": 1, "b": 2, "c": 4});
+        stamp_field_clocks_at(Some((&previous, 7)), &mut next, 9);
+        assert_eq!(next["_f"], json!({"a": 5, "b": 0, "c": 9}));
+
+        // No previous version, or one that is not an object: all new.
+        for previous in [None, Some((&json!("legacy"), 7))] {
+            let mut next = json!({"a": 1});
+            stamp_field_clocks_at(previous, &mut next, 9);
+            assert_eq!(next["_f"], json!({"a": 9}));
+        }
+    }
+
+    #[test]
+    fn with_clocks_on_both_sides_the_stamps_change_nothing() {
+        let a = json!({"x": 1, "y": 1, "gone": 1, "_f": {"x": 5, "y": 2, "gone": 3}});
+        let b = json!({"x": 2, "y": 2, "_f": {"x": 4, "y": 6, "gone": 4}});
+        for (existing, incoming) in [(&a, &b), (&b, &a)] {
+            let plain = field_lww_merge(existing, incoming);
+            assert!(plain.is_some());
+            for (existing_at, incoming_at) in [(0, 0), (1, 100), (100, 1)] {
+                assert_eq!(
+                    field_lww_merge_at(existing, existing_at, incoming, incoming_at),
+                    plain
+                );
+            }
+        }
+        // Two versions without clocks are still not this module's to merge.
+        assert_eq!(
+            field_lww_merge_at(&json!({"x": 1}), 5, &json!({"x": 2}), 6),
+            None
+        );
+    }
+
+    #[test]
+    fn a_version_without_clocks_is_a_whole_record_write_at_its_stamp() {
+        let whole = json!({"title": "whole", "note": "n"});
+        let clocked = json!({"title": "edit", "extra": 1, "_f": {"title": 20, "extra": 20}});
+
+        // Stored without clocks, then a clocked write arrives. Written at
+        // 10, the stored version is older than the edit of `title` and
+        // than the new field; written at 30, it is newer than both, and
+        // its not having `extra` is as much a part of it as its title.
+        assert_eq!(
+            field_lww_merge_at(&whole, 10, &clocked, 20).unwrap(),
+            json!({
+                "title": "edit", "note": "n", "extra": 1,
+                "_f": {"title": 20, "note": 10, "extra": 20}
+            })
+        );
+        assert_eq!(
+            field_lww_merge_at(&whole, 30, &clocked, 20).unwrap(),
+            json!({
+                "title": "whole", "note": "n",
+                "_f": {"title": 30, "note": 30, "extra": 30}
+            })
+        );
+
+        // The other way round: a write without clocks arrives over a
+        // clocked version. The same two outcomes, by the same rule.
+        assert_eq!(
+            field_lww_merge_at(&clocked, 20, &whole, 10).unwrap(),
+            json!({
+                "title": "edit", "note": "n", "extra": 1,
+                "_f": {"title": 20, "note": 10, "extra": 20}
+            })
+        );
+        assert_eq!(
+            field_lww_merge_at(&clocked, 20, &whole, 30).unwrap(),
+            json!({
+                "title": "whole", "note": "n",
+                "_f": {"title": 30, "note": 30, "extra": 30}
+            })
+        );
+
+        // Without the stamps there is nothing to place the unclocked side
+        // by, and the side with a clock wins wherever it has one.
+        assert_eq!(
+            field_lww_merge(&whole, &clocked).unwrap()["title"],
+            json!("edit")
+        );
+    }
+
+    /// A replica that field-merges holds a copy from time 10. Another
+    /// replica, which writes whole records, changes `note` at 30. The first
+    /// then edits `title` only. Its copy of `note` is stale, and it never
+    /// touched it.
+    #[test]
+    fn a_field_carried_along_never_overwrites_a_newer_whole_record_write() {
+        let seen = json!({"title": "base", "note": "old"});
+        let stored = json!({"title": "base", "note": "new"});
+        for edited_at in [20, 40] {
+            let mut edit = json!({"title": "mine", "note": "old"});
+            stamp_field_clocks_at(Some((&seen, 10)), &mut edit, edited_at);
+            let merged = field_lww_merge_at(&stored, 30, &edit, edited_at).unwrap();
+            assert_eq!(merged["note"], "new", "edited at {edited_at}");
+            // The title goes to whichever write of it is the later one.
+            let title = if edited_at > 30 { "mine" } else { "base" };
+            assert_eq!(merged["title"], title, "edited at {edited_at}");
+        }
+    }
+
+    /// A replica wrote the whole record at 15, before its collection was
+    /// field merged, and has not sent it. After the switch it edits one
+    /// field at 25, and the two writes travel as one op. The first write
+    /// must not be forgotten for want of a clock.
+    #[test]
+    fn an_unsent_write_from_before_the_clocks_keeps_its_place_in_time() {
+        let unsent = json!({"title": "mine", "note": "n"});
+        let mut edit = json!({"title": "mine", "note": "edited"});
+        stamp_field_clocks_at(Some((&unsent, 15)), &mut edit, 25);
+        assert_eq!(edit["_f"], json!({"title": 15, "note": 25}));
+
+        // Against the version the server had before: both fields arrive.
+        let before = json!({"title": "base", "note": "n"});
+        let merged = field_lww_merge_at(&before, 10, &edit, 25).unwrap();
+        assert_eq!(
+            (&merged["title"], &merged["note"]),
+            (&json!("mine"), &json!("edited"))
+        );
+
+        // Against a version written in between, the earlier write loses
+        // as it would have under whole-record LWW, and the later wins.
+        let between = json!({"title": "theirs", "note": "n"});
+        let merged = field_lww_merge_at(&between, 20, &edit, 25).unwrap();
+        assert_eq!(
+            (&merged["title"], &merged["note"]),
+            (&json!("theirs"), &json!("edited"))
+        );
+    }
+
+    #[test]
+    fn first_edits_of_an_unclocked_record_both_survive_by_stamp_as_well() {
+        let base = json!({"title": "base", "status": "open", "note": "n"});
+        let mut retitled = json!({"title": "new", "status": "open", "note": "n"});
+        stamp_field_clocks_at(Some((&base, 10)), &mut retitled, 20);
+        let mut closed = json!({"title": "base", "status": "done", "note": "n"});
+        stamp_field_clocks_at(Some((&base, 10)), &mut closed, 21);
+
+        let expected = json!({
+            "title": "new", "status": "done", "note": "n",
+            "_f": {"title": 20, "status": 21, "note": 10}
+        });
+        for [(first, first_at), (second, second_at)] in [
+            [(&retitled, 20), (&closed, 21)],
+            [(&closed, 21), (&retitled, 20)],
+        ] {
+            let after_first = field_lww_merge_at(&base, 10, first, first_at).unwrap();
+            let merged =
+                field_lww_merge_at(&after_first, first_at.max(10), second, second_at).unwrap();
+            assert_eq!(merged, expected);
+        }
     }
 
     /// Replica X: starts from `{a, note}`, removes `note` at 5, then makes an

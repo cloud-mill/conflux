@@ -23,7 +23,7 @@ use conflux_client::MemoryStore;
 use conflux_core::hlc::MAX_STAMP;
 use conflux_core::store::{LocalStore, PendingOp, StoreError};
 use conflux_core::types::{
-    OpKind, Operation, Record, RecordKey, RecoveryEntry, RecoveryKind, SyncMeta,
+    OpKind, Operation, Record, RecordKey, RecoveryEntry, RecoveryKind, SyncMeta, MAX_PAYLOAD_DEPTH,
 };
 use conflux_sqlite::SqliteStore;
 use serde_json::{json, Value};
@@ -88,6 +88,15 @@ async fn queue(store: &dyn LocalStore) -> Vec<(String, bool)> {
         .collect()
 }
 
+/// A payload nested exactly `depth` levels.
+fn nested(depth: usize) -> Value {
+    let mut value = json!("leaf");
+    for _ in 0..depth {
+        value = Value::Array(vec![value]);
+    }
+    value
+}
+
 fn ids(names: &[&str]) -> Vec<String> {
     names.iter().map(|s| s.to_string()).collect()
 }
@@ -95,7 +104,7 @@ fn ids(names: &[&str]) -> Vec<String> {
 mod checks {
     use super::*;
 
-    // ----- identity and metadata ------------------------------------------
+    // ----- identity and metadata -----
 
     pub async fn a_fresh_store_is_empty_and_has_an_identity(store: &dyn LocalStore) {
         let meta = store.meta().await.unwrap();
@@ -122,7 +131,7 @@ mod checks {
         assert_eq!(store.meta().await.unwrap(), provisioned);
     }
 
-    // ----- the record cache -----------------------------------------------
+    // ----- the record cache -----
 
     pub async fn records_round_trip_unchanged(store: &dyn LocalStore) {
         let payloads = [
@@ -277,7 +286,7 @@ mod checks {
         assert!(!left[0].deleted);
     }
 
-    // ----- remote changes and snapshots -----------------------------------
+    // ----- remote changes and snapshots -----
 
     pub async fn remote_changes_and_their_cursor_land_together(store: &dyn LocalStore) {
         let mut a = task("a", json!({ "v": 1 }));
@@ -351,7 +360,198 @@ mod checks {
         assert_eq!(store.meta().await.unwrap().generation, 4);
     }
 
-    // ----- capture and the outbox -----------------------------------------
+    // ----- a snapshot staged page by page -----
+    //
+    // Staging is optional: a store that has no staging area says so when
+    // asked to begin, and then there is nothing more to check.
+
+    pub async fn a_staged_snapshot_is_out_of_sight_until_it_replaces_the_cache(
+        store: &dyn LocalStore,
+    ) {
+        store.put_record(&task("stale", json!({}))).await.unwrap();
+        store
+            .put_record(&record("notes", "stale", json!({})))
+            .await
+            .unwrap();
+        capture(store, "op-1", "pending", json!({ "mine": true })).await;
+        store.mark_inflight(&ids(&["op-1"])).await.unwrap();
+        let entry = RecoveryEntry {
+            at_ms: 1,
+            kind: RecoveryKind::Skipped,
+            reason: None,
+            ops: vec![],
+            replaced: vec![],
+        };
+        store.add_recovery(&entry).await.unwrap();
+        let before = store.meta().await.unwrap();
+        let mut cache = store.list_records("tasks").await.unwrap();
+        cache.sort_by(|a, b| a.id.cmp(&b.id));
+
+        if !store.begin_staged_snapshot().await.unwrap() {
+            return;
+        }
+        let mut fresh = task("fresh", json!({ "from": "server" }));
+        fresh.seq = 12;
+        // The whole range of both numbers survives the staging area too.
+        let mut note = record("notes", "fresh", json!([1, "two", null]));
+        (note.updated_at, note.seq) = (MAX_STAMP, u64::MAX);
+        store.stage_snapshot(&[fresh.clone()]).await.unwrap();
+        store.stage_snapshot(&[note.clone()]).await.unwrap();
+
+        // Nothing has happened as far as a reader can tell...
+        let mut seen = store.list_records("tasks").await.unwrap();
+        seen.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(seen, cache);
+        assert_eq!(store.get_record("tasks", "fresh").await.unwrap(), None);
+        assert_eq!(store.meta().await.unwrap(), before);
+        // ...while the engine can look at what is on its way, and only at
+        // that: the cache is not the staging area.
+        assert_eq!(
+            store.staged_record("tasks", "fresh").await.unwrap(),
+            Some(fresh.clone())
+        );
+        assert_eq!(
+            store.staged_record("notes", "fresh").await.unwrap(),
+            Some(note.clone())
+        );
+        assert_eq!(store.staged_record("tasks", "stale").await.unwrap(), None);
+
+        store.replace_with_staged_snapshot(3, 12).await.unwrap();
+
+        // As after `replace_with_snapshot`: every collection's rows are
+        // replaced, and nothing else has changed.
+        assert_eq!(store.list_records("tasks").await.unwrap(), [fresh]);
+        assert_eq!(store.list_records("notes").await.unwrap(), [note]);
+        assert_eq!(
+            store.meta().await.unwrap(),
+            SyncMeta {
+                client_id: before.client_id,
+                since: 12,
+                generation: 3
+            }
+        );
+        assert_eq!(queue(store).await, [("op-1".to_string(), true)]);
+        assert_eq!(store.recovery_entries().await.unwrap(), [entry]);
+        // The store goes on working on the adopted records.
+        store.put_record(&task("later", json!({}))).await.unwrap();
+        assert_eq!(store.list_records("tasks").await.unwrap().len(), 2);
+    }
+
+    pub async fn staging_keeps_the_last_version_handed_in_and_drops_deletions(
+        store: &dyn LocalStore,
+    ) {
+        if !store.begin_staged_snapshot().await.unwrap() {
+            return;
+        }
+        let version = |id: &str, n: u64| {
+            let mut record = task(id, json!({ "version": n }));
+            record.seq = n;
+            record
+        };
+        store
+            .stage_snapshot(&[version("a", 1), version("b", 2), version("c", 3)])
+            .await
+            .unwrap();
+        // A later page: `a` again, `b` deleted, and `d` twice in one page.
+        let mut gone = version("b", 5);
+        gone.deleted = true;
+        store
+            .stage_snapshot(&[version("a", 4), gone, version("d", 6), version("d", 7)])
+            .await
+            .unwrap();
+        // A page may be empty (a stretch of the feed that held deletions).
+        store.stage_snapshot(&[]).await.unwrap();
+        // A deletion of something never staged is nothing to object to.
+        let mut never = version("never", 8);
+        never.deleted = true;
+        store.stage_snapshot(&[never]).await.unwrap();
+
+        assert_eq!(
+            store.staged_record("tasks", "a").await.unwrap(),
+            Some(version("a", 4))
+        );
+        assert_eq!(store.staged_record("tasks", "b").await.unwrap(), None);
+
+        store.replace_with_staged_snapshot(1, 8).await.unwrap();
+        let mut adopted = store.list_records("tasks").await.unwrap();
+        adopted.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(adopted, [version("a", 4), version("c", 3), version("d", 7)]);
+    }
+
+    /// An empty staging area must never be taken for an empty workspace:
+    /// that would wipe the replica.
+    pub async fn a_staged_snapshot_is_adopted_once_and_only_after_it_was_begun(
+        store: &dyn LocalStore,
+    ) {
+        let kept = task("kept", json!({ "n": 1 }));
+        store
+            .replace_with_snapshot(std::slice::from_ref(&kept), 1, 4)
+            .await
+            .unwrap();
+        if !store.begin_staged_snapshot().await.unwrap() {
+            return;
+        }
+        // Begun, then begun again: the first reading was abandoned, and
+        // what it staged is gone.
+        store
+            .stage_snapshot(&[task("abandoned", json!({}))])
+            .await
+            .unwrap();
+        assert!(store.begin_staged_snapshot().await.unwrap());
+        assert_eq!(
+            store.staged_record("tasks", "abandoned").await.unwrap(),
+            None
+        );
+        let adopted = task("adopted", json!({ "n": 2 }));
+        store
+            .stage_snapshot(std::slice::from_ref(&adopted))
+            .await
+            .unwrap();
+        store.replace_with_staged_snapshot(2, 9).await.unwrap();
+
+        // Used up. Nothing can be staged or adopted until the next begin,
+        // and trying changes nothing: the cache is what was adopted.
+        assert!(store.replace_with_staged_snapshot(3, 20).await.is_err());
+        assert!(store.stage_snapshot(&[kept]).await.is_err());
+        assert!(store.staged_record("tasks", "adopted").await.is_err());
+        assert_eq!(store.list_records("tasks").await.unwrap(), [adopted]);
+        let meta = store.meta().await.unwrap();
+        assert_eq!((meta.generation, meta.since), (2, 9));
+
+        // A snapshot of an empty workspace is begun like any other, and
+        // then it does empty the cache.
+        assert!(store.begin_staged_snapshot().await.unwrap());
+        store.replace_with_staged_snapshot(4, 21).await.unwrap();
+        assert!(store.list_records("tasks").await.unwrap().is_empty());
+        assert_eq!(store.meta().await.unwrap().generation, 4);
+    }
+
+    pub async fn staged_stamps_count_towards_the_mark(store: &dyn LocalStore) {
+        if !store.begin_staged_snapshot().await.unwrap() {
+            return;
+        }
+        let stamped = |id: &str, updated_at: u64, deleted: bool| Record {
+            updated_at,
+            deleted,
+            ..task(id, json!({}))
+        };
+        store
+            .stage_snapshot(&[
+                stamped("a", 5_000, false),
+                // A deletion leaves no row, and its stamp counts all the same.
+                stamped("b", 7_000, true),
+                // Not a clock reading: stored, and not counted.
+                stamped("c", MAX_STAMP + 1, false),
+            ])
+            .await
+            .unwrap();
+        store.replace_with_staged_snapshot(1, 3).await.unwrap();
+        assert_eq!(store.max_stamp().await.unwrap(), 7_000);
+        let far = store.get_record("tasks", "c").await.unwrap().unwrap();
+        assert_eq!(far.updated_at, MAX_STAMP + 1);
+    }
+
+    // ----- capture and the outbox -----
 
     pub async fn a_capture_writes_the_record_and_queues_the_op(store: &dyn LocalStore) {
         let data = json!({ "title": "captured" });
@@ -636,7 +836,7 @@ mod checks {
         assert_eq!(outbox(store).await.len(), 2);
     }
 
-    // ----- the recovery log -----------------------------------------------
+    // ----- the recovery log -----
 
     pub async fn the_recovery_log_keeps_entries_in_order_until_cleared(store: &dyn LocalStore) {
         let refused = RecoveryEntry {
@@ -675,7 +875,7 @@ mod checks {
         assert_eq!(store.pending_count().await.unwrap(), 1);
     }
 
-    // ----- what the engine remembers across restarts -----------------------
+    // ----- what the engine remembers across restarts -----
 
     pub async fn the_stamp_mark_counts_every_write_and_never_drops(store: &dyn LocalStore) {
         let stamped = |id: &str, updated_at: u64| Record {
@@ -793,7 +993,75 @@ mod checks {
         assert!(!store.repair_pending().await.unwrap());
     }
 
-    // ----- concurrent reads -----------------------------------------------
+    // ----- payload depth -----
+
+    /// The deepest payload the protocol allows comes back from every place
+    /// a store keeps payloads in: the record cache, the outbox, and the
+    /// recovery log, where it sits inside an entry.
+    pub async fn a_payload_at_the_depth_limit_round_trips(store: &dyn LocalStore) {
+        let data = nested(MAX_PAYLOAD_DEPTH);
+        capture(store, "op-1", "deep", data.clone()).await;
+        let row = store.get_record("tasks", "deep").await.unwrap();
+        assert_eq!(row.expect("kept").data, data);
+        let queued = outbox(store).await;
+        assert_eq!(queued[0].op.data, Some(data.clone()));
+
+        let entry = RecoveryEntry {
+            at_ms: 1,
+            kind: RecoveryKind::Refused,
+            reason: None,
+            ops: vec![queued[0].op.clone()],
+            replaced: vec![task("deep", data)],
+        };
+        store.add_recovery(&entry).await.unwrap();
+        assert_eq!(store.recovery_entries().await.unwrap(), [entry]);
+    }
+
+    /// Past that limit a store may take a local write or turn it away.
+    /// What it must not do is take it and then be unable to read it: one
+    /// unreadable row stops the queue and fails every listing.
+    pub async fn a_store_keeps_nothing_it_cannot_hand_out_again(store: &dyn LocalStore) {
+        capture(store, "op-1", "a", json!({})).await;
+        let deep = nested(MAX_PAYLOAD_DEPTH + 100);
+
+        let captured = store
+            .apply_local(
+                &task("deep", deep.clone()),
+                &put_op("op-2", "deep", deep.clone()),
+            )
+            .await;
+        let row = store.get_record("tasks", "deep").await.unwrap();
+        let queued = outbox(store).await;
+        match captured {
+            Ok(()) => {
+                assert_eq!(row.expect("kept").data, deep);
+                assert_eq!(queued.len(), 2);
+                assert_eq!(queued[1].op.data, Some(deep.clone()));
+            }
+            Err(StoreError::Backend(_)) => {
+                assert_eq!(row, None, "a refused capture writes nothing");
+                assert_eq!(queued.len(), 1);
+            }
+        }
+
+        let written = store.put_record(&task("plain", deep.clone())).await;
+        let row = store.get_record("tasks", "plain").await.unwrap();
+        match written {
+            Ok(()) => assert_eq!(row.expect("kept").data, deep),
+            Err(StoreError::Backend(_)) => assert_eq!(row, None),
+        }
+
+        // Either way everything can still be read.
+        assert!(store
+            .list_records("tasks")
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.id == "a"));
+        assert_eq!(outbox(store).await[0].op.op_id, "op-1");
+    }
+
+    // ----- concurrent reads -----
 
     /// The application reads the store directly while the engine writes
     /// it. A capture is one atomic step, so no reader may ever catch a
@@ -852,6 +1120,8 @@ macro_rules! contract_suite {
             a_fresh_store_is_empty_and_has_an_identity,
             set_meta_overwrites_identity_and_position,
             records_round_trip_unchanged,
+            a_payload_at_the_depth_limit_round_trips,
+            a_store_keeps_nothing_it_cannot_hand_out_again,
             names_are_opaque_strings,
             stamps_and_seqs_use_the_full_u64_range,
             a_later_write_replaces_the_record,
@@ -859,6 +1129,10 @@ macro_rules! contract_suite {
             a_tombstone_removes_the_row_on_every_write_path,
             remote_changes_and_their_cursor_land_together,
             a_snapshot_replaces_the_cache_and_nothing_else,
+            a_staged_snapshot_is_out_of_sight_until_it_replaces_the_cache,
+            staging_keeps_the_last_version_handed_in_and_drops_deletions,
+            a_staged_snapshot_is_adopted_once_and_only_after_it_was_begun,
+            staged_stamps_count_towards_the_mark,
             a_capture_writes_the_record_and_queues_the_op,
             edits_to_one_record_coalesce_into_its_queued_op,
             coalescing_follows_the_latest_kind,

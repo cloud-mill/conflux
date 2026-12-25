@@ -32,6 +32,10 @@
 //!
 //! Records the store hands back never have `deleted` set: a tombstone
 //! written through any method removes the row instead of storing it.
+//!
+//! The four methods for staging a snapshot are optional. Implement them
+//! when the store keeps its records somewhere larger than memory, so that
+//! a replica can adopt a workspace it could not hold in memory at once.
 
 use crate::types::{Operation, Record, RecordKey, RecoveryEntry, SyncMeta};
 use async_trait::async_trait;
@@ -64,7 +68,7 @@ pub enum StoreError {
 /// invariant every implementation must uphold.
 #[async_trait]
 pub trait LocalStore: Send + Sync + 'static {
-    // ----- records -------------------------------------------------------
+    // ----- records -----
 
     /// One record of the replica, or `None` if it does not exist locally
     /// (never written, or deleted).
@@ -96,7 +100,7 @@ pub trait LocalStore: Send + Sync + 'static {
         cursor: u64,
     ) -> Result<(), StoreError>;
 
-    // ----- outbox --------------------------------------------------------
+    // ----- outbox -----
 
     /// Capture a local mutation: write the record (or remove it, for a
     /// tombstone) and queue the op in ONE atomic step. If the record's last
@@ -142,7 +146,7 @@ pub trait LocalStore: Send + Sync + 'static {
     async fn rewrite_op(&self, op_id: &str, data: Value, updated_at: u64)
         -> Result<(), StoreError>;
 
-    // ----- metadata and recovery ----------------------------------------
+    // ----- metadata and recovery -----
 
     /// The replica's identity and sync position. A fresh store reports a
     /// newly generated `client_id` with `since` and `generation` both 0;
@@ -165,7 +169,7 @@ pub trait LocalStore: Send + Sync + 'static {
     /// it).
     async fn clear_recovery(&self) -> Result<(), StoreError>;
 
-    // ----- what the engine must remember across restarts ---------------
+    // ----- what the engine must remember across restarts -----
     //
     // These three have defaults so that a store written against an earlier
     // version of the trait keeps compiling. The defaults are safe but lose
@@ -216,4 +220,71 @@ pub trait LocalStore: Send + Sync + 'static {
         let _ = pending;
         Ok(())
     }
+
+    // ----- a snapshot too large to hold in memory -----
+    //
+    // A snapshot that comes in several pages is put into a staging area
+    // page by page, out of sight, and takes the place of the record cache
+    // in one step once it is complete. The replica then needs memory for
+    // one page, not for the workspace. These four have defaults as well: a
+    // store without them reports that it has no staging area, and the
+    // engine holds such a snapshot in memory and hands it over through
+    // [`Self::replace_with_snapshot`], as it does one that fits a page.
+
+    /// Empty the staging area and get it ready for a new snapshot. `false`
+    /// means this store has none, and the other three methods are not
+    /// called.
+    ///
+    /// Whatever was staged before is discarded: it belongs to a reading
+    /// that was abandoned (a failed request, a restart, a workspace
+    /// replaced half way). A durable store should also discard it when it
+    /// is opened.
+    async fn begin_staged_snapshot(&self) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    /// Add one page to the staging area. Pages are given in the order to
+    /// apply them, and so are the records of a page: a record replaces any
+    /// staged version of itself, and one with `deleted = true` removes it.
+    ///
+    /// Nothing staged is visible through [`Self::get_record`] or
+    /// [`Self::list_records`], and the record cache is not touched. The
+    /// stamps count towards [`Self::max_stamp`] like those of any write.
+    async fn stage_snapshot(&self, records: &[Record]) -> Result<(), StoreError> {
+        let _ = records;
+        Err(no_staging_area())
+    }
+
+    /// One staged record, or `None` if the snapshot being staged does not
+    /// hold it. The engine asks for the few records that queued work is
+    /// about to overwrite.
+    async fn staged_record(
+        &self,
+        collection: &str,
+        id: &str,
+    ) -> Result<Option<Record>, StoreError> {
+        let _ = (collection, id);
+        Err(no_staging_area())
+    }
+
+    /// [`Self::replace_with_snapshot`], with the staged records as the
+    /// snapshot: they become the record cache, and the cursor and
+    /// generation commit with them, in ONE atomic step. The staging area
+    /// is left empty. The outbox and the recovery log are preserved.
+    ///
+    /// Fails, and changes nothing, unless a snapshot was begun with
+    /// [`Self::begin_staged_snapshot`] and has not been used yet: an empty
+    /// staging area must never be mistaken for an empty workspace.
+    async fn replace_with_staged_snapshot(
+        &self,
+        generation: u64,
+        cursor: u64,
+    ) -> Result<(), StoreError> {
+        let _ = (generation, cursor);
+        Err(no_staging_area())
+    }
+}
+
+fn no_staging_area() -> StoreError {
+    StoreError::Backend("this store has no staging area for snapshots".into())
 }

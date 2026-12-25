@@ -40,6 +40,9 @@ async fn a_replica_that_fell_behind_catches_up_page_by_page() {
     a.sync.delete("rows", "seed").await.unwrap();
     a.settle().await;
     let pulls_before = b.wire.pulls().len();
+    // However many snapshots it took `b` to bootstrap (one per cycle it
+    // ran while the workspace was still empty), that part is over.
+    let snapshots_before = b.wire.snapshot_count();
 
     b.go_online();
     b.settle().await;
@@ -63,7 +66,7 @@ async fn a_replica_that_fell_behind_catches_up_page_by_page() {
     ids.sort();
     assert_eq!(ids, ["r0", "r1", "r2", "r3", "r4", "r5", "r6"]);
     // No snapshot was needed: paging alone brought the replica level.
-    assert_eq!(b.wire.snapshot_count(), 2, "bootstrap snapshots only");
+    assert_eq!(b.wire.snapshot_count(), snapshots_before);
 }
 
 #[tokio::test(start_paused = true)]

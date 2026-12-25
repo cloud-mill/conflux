@@ -29,8 +29,11 @@
 //!
 //! - [`SyncEngine::builder`] wires a store, a transport and (optionally) a
 //!   resolver and an [`EngineConfig`], and spawns the engine task.
-//! - [`SyncHandle`] is what the application holds: `put`, `delete`, `get`,
-//!   `list`, plus status, events and the recovery log.
+//! - [`SyncHandle`] is what the application holds: `put`, `patch`,
+//!   `delete`, `get`, `list`, plus status, events and the recovery log.
+//! - [`Patch`] is a field-level write: the fields to set and to remove on
+//!   a record that exists, for editors that hold a record open while
+//!   others change it (see [`patch`]).
 //! - [`MemoryStore`] is the built-in store for tests and throwaway
 //!   replicas; `conflux-sqlite` provides a durable one.
 //! - [`SyncStatus`] and [`SyncEvent`] are everything the engine reports.
@@ -81,11 +84,13 @@ pub mod config;
 pub mod engine;
 pub mod events;
 pub mod memory;
+pub mod patch;
 
 pub use config::EngineConfig;
 pub use engine::{EngineError, SyncEngine, SyncEngineBuilder, SyncHandle};
 pub use events::{SyncEvent, SyncStatus};
 pub use memory::MemoryStore;
+pub use patch::Patch;
 
 /// Re-export of the protocol crate, so applications need only one direct
 /// dependency.

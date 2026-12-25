@@ -6,9 +6,12 @@
 //! leaves the machine.
 
 use async_trait::async_trait;
+use axum::extract::DefaultBodyLimit;
 use conflux_client::{EngineConfig, MemoryStore, SyncEngine, SyncStatus};
-use conflux_core::transport::{Transport, TransportError};
-use conflux_core::types::Record;
+use conflux_core::transport::{EventStream, Transport, TransportError};
+use conflux_core::types::{
+    PullRequest, PullResponse, PushRequest, PushResponse, Record, SnapshotResponse,
+};
 use conflux_http::HttpTransport;
 use conflux_server::http::{router, Authenticator, SingleWorkspace, StaticTokens};
 use conflux_server::{
@@ -18,7 +21,8 @@ use futures_util::StreamExt;
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 macro_rules! wait_until {
@@ -58,7 +62,10 @@ async fn serve(core: Arc<SyncCore<MemoryServerStore>>) -> String {
 }
 
 async fn serve_with<S: ServerStore>(core: Arc<SyncCore<S>>, auth: impl Authenticator) -> String {
-    let app = router(core, Arc::new(auth));
+    serve_app(router(core, Arc::new(auth))).await
+}
+
+async fn serve_app(app: axum::Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -173,6 +180,119 @@ async fn engines_converge_over_http_and_sse() {
     b.shutdown().await;
 }
 
+/// An [`HttpTransport`] behind a switch, which also notes how many ops each
+/// push carried and how it ended. While the switch is off no request leaves
+/// the process: a backlog can build up without a dead port to aim at.
+struct Switched {
+    inner: HttpTransport,
+    on: AtomicBool,
+    pushes: Mutex<Vec<(usize, Result<(), String>)>>,
+}
+
+impl Switched {
+    fn on(inner: HttpTransport) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            on: AtomicBool::new(true),
+            pushes: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn switch(&self, on: bool) {
+        self.on.store(on, Ordering::SeqCst);
+    }
+
+    fn check(&self) -> Result<(), TransportError> {
+        if self.on.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(TransportError::Unavailable("switched off".into()))
+        }
+    }
+
+    /// Every push that reached the network: its op count and its outcome.
+    fn pushes(&self) -> Vec<(usize, Result<(), String>)> {
+        self.pushes.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Transport for Switched {
+    async fn push(&self, req: PushRequest) -> Result<PushResponse, TransportError> {
+        self.check()?;
+        let ops = req.ops.len();
+        let result = self.inner.push(req).await;
+        let outcome = result.as_ref().map(|_| ()).map_err(|e| e.to_string());
+        self.pushes.lock().unwrap().push((ops, outcome));
+        result
+    }
+
+    async fn pull(&self, req: PullRequest) -> Result<PullResponse, TransportError> {
+        self.check()?;
+        self.inner.pull(req).await
+    }
+
+    async fn snapshot(&self) -> Result<SnapshotResponse, TransportError> {
+        self.check()?;
+        self.inner.snapshot().await
+    }
+
+    async fn events(&self) -> EventStream {
+        self.inner.events().await
+    }
+}
+
+#[tokio::test]
+async fn a_backlog_too_large_for_one_request_is_delivered_in_several() {
+    let core = new_core();
+    let base = serve(core.clone()).await;
+    let link = Switched::on(HttpTransport::new(&base).bearer("token-a"));
+    let a = SyncEngine::builder()
+        .store(MemoryStore::new())
+        .transport_arc(link.clone())
+        .config(test_config())
+        .spawn()
+        .await
+        .unwrap();
+    wait_until!("first contact", a.status() == SyncStatus::Synced);
+
+    // The connection goes, and six records of 400 KiB are written without
+    // it. Each is within the validator's 512 KiB cap; together they come
+    // to 2.4 MiB, more than the router accepts in one request body.
+    link.switch(false);
+    let body = "x".repeat(400 * 1024);
+    for n in 0..6 {
+        a.put("docs", format!("d{n}"), json!({ "body": body }))
+            .await
+            .unwrap();
+    }
+    assert_eq!(a.status().pending(), 6);
+
+    link.switch(true);
+    wait_until!(
+        format!("the backlog to drain; pushes so far: {:?}", link.pushes()),
+        a.status() == SyncStatus::Synced
+    );
+
+    // Two of these records fit the engine's default 1 MiB request budget,
+    // three do not: three requests, none of them refused.
+    assert_eq!(link.pushes(), [(2, Ok(())), (2, Ok(())), (2, Ok(()))]);
+    // Applied once each, in the order they were written.
+    for n in 0..6u64 {
+        let stored = core
+            .store()
+            .get("ws-http", "docs", &format!("d{n}"))
+            .await
+            .unwrap()
+            .expect("delivered");
+        assert_eq!(stored.seq, n + 1);
+        assert_eq!(stored.data["body"].as_str().map(str::len), Some(body.len()));
+    }
+    assert_eq!(core.store().meta("ws-http").await.unwrap().cursor, 6);
+
+    a.shutdown().await;
+}
+
 #[tokio::test]
 async fn bad_token_is_unauthorized() {
     let core = Arc::new(SyncCore::new(MemoryServerStore::new()));
@@ -205,7 +325,7 @@ async fn stale_generation_maps_to_conflict() {
     }
 }
 
-// ----- the wire, without the Rust client ------------------------------------
+// ----- the wire, without the Rust client -----
 
 #[tokio::test]
 async fn the_push_endpoint_speaks_camel_case_json() {
@@ -366,6 +486,247 @@ async fn a_large_snapshot_has_the_same_shape_as_a_small_one() {
     assert_eq!(last.get("deleted"), None);
 }
 
+// ----- a snapshot read in pages -----
+
+/// A put or a delete of `tasks/<id>`, as a push of its own.
+async fn write(core: &SyncCore<MemoryServerStore>, op_id: &str, id: &str, data: Option<Value>) {
+    let kind = if data.is_some() { "put" } else { "delete" };
+    let request = json!({ "clientId": "raw-client", "generation": 1, "ops": [{
+        "opId": op_id, "collection": "tasks", "id": id, "kind": kind,
+        "data": data, "updatedAt": 5_000, "generation": 1
+    }] });
+    let response = core
+        .push("ws-http", serde_json::from_value(request).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            response.outcomes[0].result,
+            conflux_core::types::OpResult::Applied { .. }
+        ),
+        "{op_id}: {:?}",
+        response.outcomes[0].result
+    );
+}
+
+/// A payload of about 300 KiB: three to a page.
+fn bulky(id: &str) -> Value {
+    json!({ "id": id, "body": "x".repeat(300 * 1024) })
+}
+
+/// A workspace of `records` bulky records, `t1` (seq 1) onwards.
+async fn bulky_workspace(records: usize) -> Arc<SyncCore<MemoryServerStore>> {
+    let core = new_core();
+    for n in 1..=records {
+        let id = format!("t{n}");
+        write(&core, &format!("seed-{n}"), &id, Some(bulky(&id))).await;
+    }
+    core
+}
+
+#[tokio::test]
+async fn the_snapshot_endpoint_pages_with_after() {
+    let base = serve(bulky_workspace(10).await).await;
+
+    let mut after = 0;
+    let mut ids = Vec::new();
+    let mut sizes = Vec::new();
+    loop {
+        let response = get(&base, &format!("/v1/snapshot?after={after}"), "token-a").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.bytes().await.unwrap();
+        sizes.push(body.len());
+        let page: Value = serde_json::from_slice(&body).unwrap();
+        // The wire shape, spelled out.
+        let mut keys: Vec<&str> = page
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["cursor", "generation", "hasMore", "next", "records"]);
+        assert_eq!(page["generation"], json!(1));
+        if after == 0 {
+            assert_eq!(page["cursor"], json!(10), "where the workspace stood");
+        }
+        for record in page["records"].as_array().unwrap() {
+            ids.push(record["id"].as_str().unwrap().to_string());
+        }
+        after = page["next"].as_u64().unwrap();
+        if page["hasMore"] == json!(false) {
+            break;
+        }
+    }
+    assert_eq!(ids, (1..=10).map(|n| format!("t{n}")).collect::<Vec<_>>());
+    // Three megabytes of workspace, and no response over about one.
+    assert_eq!(sizes.len(), 4);
+    assert!(
+        sizes.iter().all(|size| *size <= 1024 * 1024 + 256),
+        "{sizes:?}"
+    );
+
+    // Asked without `after`, as a client older than paging asks, the
+    // endpoint answers as it always did: everything, and no talk of pages.
+    let whole: Value = get(&base, "/v1/snapshot", "token-a")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(whole["records"].as_array().unwrap().len(), 10);
+    assert_eq!(whole["cursor"], json!(10));
+    assert_eq!(whole.get("hasMore"), None);
+    assert_eq!(whole.get("next"), None);
+
+    // A position that is not a number is the client's mistake.
+    let response = get(&base, "/v1/snapshot?after=soon", "token-a").await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+/// Writes to the workspace between the pages of a snapshot: before the
+/// second page is served, before the third, and so on.
+#[derive(Clone)]
+struct Meddler {
+    core: Arc<SyncCore<MemoryServerStore>>,
+    later_pages: Arc<AtomicUsize>,
+}
+
+async fn meddle(
+    axum::extract::State(meddler): axum::extract::State<Meddler>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let asked = request.uri().to_string();
+    if asked.starts_with("/v1/snapshot?after=") && asked != "/v1/snapshot?after=0" {
+        let core = &meddler.core;
+        match meddler.later_pages.fetch_add(1, Ordering::SeqCst) {
+            // The first page (t1, t2, t3) has been read.
+            0 => {
+                write(core, "m1", "t1", None).await; // read already: deleted
+                write(core, "m2", "t2", Some(json!({ "v": 2 }))).await; // read already: rewritten
+                write(core, "m3", "t12", None).await; // not read yet: deleted
+                write(core, "m4", "t5", Some(json!({ "v": 2 }))).await; // next up: rewritten
+                write(core, "m5", "t13", Some(json!({ "v": 1 }))).await; // new
+            }
+            1 => write(core, "m6", "t4", None).await, // read on the second page: deleted
+            2 => write(core, "m7", "t14", Some(json!({ "v": 1 }))).await,
+            _ => {}
+        }
+    }
+    next.run(request).await
+}
+
+#[tokio::test]
+async fn a_workspace_written_while_its_snapshot_is_read_is_read_exactly() {
+    let core = bulky_workspace(12).await;
+    let meddler = Meddler {
+        core: core.clone(),
+        later_pages: Arc::default(),
+    };
+    let app = router(core.clone(), Arc::new(SingleWorkspace("ws-http".into()))).layer(
+        axum::middleware::from_fn_with_state(meddler.clone(), meddle),
+    );
+    let base = serve_app(app).await;
+
+    let read = HttpTransport::new(&base).snapshot().await.unwrap();
+    assert_eq!(
+        meddler.later_pages.load(Ordering::SeqCst),
+        3,
+        "four pages, written to in between"
+    );
+
+    // What the server holds once the reading is over. No two pages were
+    // read at the same moment, and still the result is this, to the seq.
+    let mut now = core.snapshot("ws-http").await.unwrap();
+    now.records.sort_by_key(|record| record.seq);
+    assert_eq!((read.generation, read.cursor), (now.generation, now.cursor));
+    assert_eq!(read.records, now.records);
+    let ids: Vec<&str> = read.records.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["t3", "t6", "t7", "t8", "t9", "t10", "t11", "t2", "t5", "t13", "t14"]
+    );
+}
+
+/// What each response weighed, by request. (The event stream never ends,
+/// so it is let through unmeasured.)
+type Weighed = Arc<Mutex<Vec<(String, usize)>>>;
+
+async fn weigh(
+    axum::extract::State(weighed): axum::extract::State<Weighed>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let asked = request.uri().to_string();
+    let response = next.run(request).await;
+    if asked.starts_with("/v1/events") {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    weighed.lock().unwrap().push((asked, bytes.len()));
+    axum::response::Response::from_parts(parts, axum::body::Body::from(bytes))
+}
+
+#[tokio::test]
+async fn a_replica_adopts_a_workspace_far_larger_than_any_response_it_is_sent() {
+    let core = bulky_workspace(20).await;
+    let weighed = Weighed::default();
+    let app = router(core.clone(), Arc::new(SingleWorkspace("ws-http".into())))
+        .layer(axum::middleware::from_fn_with_state(weighed.clone(), weigh));
+    let base = serve_app(app).await;
+
+    let replica = SyncEngine::builder()
+        .store(MemoryStore::new())
+        .transport(HttpTransport::new(&base))
+        .config(test_config())
+        .spawn()
+        .await
+        .unwrap();
+    wait_until!(
+        "the replica holds the workspace",
+        replica.list("tasks").await.unwrap().len() == 20
+    );
+    wait_until!(
+        "the replica settles",
+        replica.status() == SyncStatus::Synced
+    );
+    let held = replica.get("tasks", "t20").await.unwrap().unwrap();
+    assert_eq!(held.data, bulky("t20"));
+    assert_eq!(held.seq, 20);
+
+    // Six megabytes arrived, about one at a time.
+    {
+        let weighed = weighed.lock().unwrap();
+        let pages: Vec<&(String, usize)> = weighed
+            .iter()
+            .filter(|(asked, _)| asked.starts_with("/v1/snapshot"))
+            .collect();
+        assert!(pages.len() >= 7, "{pages:?}");
+        assert!(
+            pages.iter().all(|(asked, _)| asked.contains("after=")),
+            "the workspace was asked for in one piece: {pages:?}"
+        );
+        let heaviest = weighed.iter().map(|(_, size)| *size).max().unwrap();
+        assert!(heaviest <= 1024 * 1024 + 256, "{weighed:?}");
+    }
+
+    // And the replica works from there like any other.
+    replica
+        .put("tasks", "mine", json!({ "v": 1 }))
+        .await
+        .unwrap();
+    wait_until!(
+        "the replica's write reaches the server",
+        core.store()
+            .get("ws-http", "tasks", "mine")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    replica.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_fenced_push_answers_409_with_the_current_generation() {
     let core = new_core();
@@ -518,6 +879,105 @@ async fn the_event_stream_is_server_sent_events_of_tagged_json() {
             json!({ "type": "generationChanged", "generation": 2 })
         ]
     );
+}
+
+// ----- request size -----
+
+/// What the router accepts in one request body: axum's default, which it
+/// inherits. The module docs of `conflux_server::http` quote this number.
+const BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+/// A well-formed push with no ops whose JSON body is exactly `len` bytes
+/// (the client id is padded to size), so that only its size is in question.
+fn push_body_of_len(len: usize) -> Vec<u8> {
+    let sized = |client_id: String| {
+        serde_json::to_vec(&json!({ "clientId": client_id, "generation": 1, "ops": [] })).unwrap()
+    };
+    let body = sized("c".repeat(len - sized(String::new()).len()));
+    assert_eq!(body.len(), len);
+    body
+}
+
+async fn post_raw_push(base: &str, body: Vec<u8>) -> reqwest::Response {
+    reqwest::Client::new()
+        .post(format!("{base}/v1/push"))
+        .bearer_auth("token-a")
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_push_body_may_be_two_mebibytes_and_not_a_byte_more() {
+    let base = serve(new_core()).await;
+
+    let at_the_limit = post_raw_push(&base, push_body_of_len(BODY_LIMIT)).await;
+    assert_eq!(at_the_limit.status(), StatusCode::OK);
+    assert_eq!(
+        at_the_limit.json::<Value>().await.unwrap(),
+        json!({ "generation": 1, "outcomes": [] })
+    );
+
+    let over = post_raw_push(&base, push_body_of_len(BODY_LIMIT + 1)).await;
+    assert_eq!(over.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn an_oversized_push_stores_nothing_and_reads_as_an_outage_to_the_client() {
+    let core = new_core();
+    let base = serve(core.clone()).await;
+
+    // Ten ops of 256 KiB: every one within the validator's cap, the
+    // request as a whole over the body limit.
+    let ops: Vec<Value> = (0..10)
+        .map(|n| {
+            json!({
+                "opId": format!("op-{n}"),
+                "collection": "docs",
+                "id": format!("d{n}"),
+                "kind": "put",
+                "data": { "body": "x".repeat(256 * 1024) },
+                "updatedAt": 1024 + n,
+                "generation": 1
+            })
+        })
+        .collect();
+    let request = json!({ "clientId": "raw-client", "generation": 1, "ops": ops });
+
+    // To the engine that is an outage to retry, never a refusal: the same
+    // status from a proxy must not cost the user their queue. It is the
+    // engine's byte budget that keeps a push from getting here.
+    let transport = HttpTransport::new(&base).bearer("token-a");
+    let pushed = transport
+        .push(serde_json::from_value(request).unwrap())
+        .await;
+    assert!(
+        matches!(pushed, Err(TransportError::Unavailable(_))),
+        "{pushed:?}"
+    );
+    // Not even the ops that would have fitted were applied.
+    assert_eq!(core.store().meta("ws-http").await.unwrap().cursor, 0);
+}
+
+#[tokio::test]
+async fn a_body_limit_layer_over_the_router_takes_effect() {
+    let auth = || Arc::new(SingleWorkspace("dev".into()));
+
+    // Raised: a body the bare router turns away is accepted.
+    let roomy = router(new_core(), auth()).layer(DefaultBodyLimit::max(2 * BODY_LIMIT));
+    let base = serve_app(roomy).await;
+    let accepted = post_raw_push(&base, push_body_of_len(BODY_LIMIT + 1)).await;
+    assert_eq!(accepted.status(), StatusCode::OK);
+
+    // Lowered: a body the bare router accepts is turned away.
+    let tight = router(new_core(), auth()).layer(DefaultBodyLimit::max(1024));
+    let base = serve_app(tight).await;
+    let refused = post_raw_push(&base, push_body_of_len(1025)).await;
+    assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let small = post_raw_push(&base, push_body_of_len(1024)).await;
+    assert_eq!(small.status(), StatusCode::OK);
 }
 
 /// A store whose every call fails, standing in for a database outage.

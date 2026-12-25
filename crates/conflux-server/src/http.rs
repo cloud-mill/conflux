@@ -3,7 +3,7 @@
 //! - `POST /v1/push` - apply a [`PushRequest`]; `409` with
 //!   `{"generation": n}` when the client's generation is stale.
 //! - `GET /v1/changes?since=&limit=` - the compacted changefeed.
-//! - `GET /v1/snapshot` - full live state.
+//! - `GET /v1/snapshot?after=` - full live state, a page at a time.
 //! - `GET /v1/events` - server-sent events; each message is one JSON
 //!   [`RemoteEvent`](conflux_core::types::RemoteEvent).
 //!
@@ -19,8 +19,83 @@
 //! | 200 | Processed. For a push, per-op results are in the body. | Act on the body. |
 //! | 401 | The [`Authenticator`] returned `None`. | Offline until credentials change. |
 //! | 409 | Push fenced: `{"generation": n}`, nothing applied. | Adopt a snapshot, replay. |
+//! | 413 | The push body is over the limit (see [Request size](#request-size)), nothing applied. | Treated as an outage. |
 //! | 4xx (other) | The request did not parse (axum's extractor rejections). | Treated as an outage. |
 //! | 500 | The store failed. | Treated as an outage; retried. |
+//!
+//! # Request size
+//!
+//! Three limits bound what a push can carry, and a deployment has to keep
+//! them in order:
+//!
+//! | Limit | Set by | Default |
+//! | --- | --- | --- |
+//! | One record's payload | the validator ([`BasicValidator::max_bytes`](crate::BasicValidator)) | 512 KiB |
+//! | One push, as a client builds it | `EngineConfig::push_bytes` in `conflux-client` | 1 MiB |
+//! | One request body, as this router accepts it | axum's default body limit, which the router inherits | 2 MiB |
+//!
+//! Going over the first costs one op: it is answered `refused`, the client
+//! archives it and its queue moves on. Going over the second costs one op
+//! as well, without a round trip: the engine never builds a request above
+//! its budget, so an op that fits no request is set aside on the replica,
+//! archived exactly as a refused one is. Going over the last costs the
+//! whole request: `413`, before a single op is read. A client cannot tell
+//! that `413` from one a proxy made up, so it does what it does with every
+//! odd status. It keeps the work and tries again later, with the same ops
+//! at the head of its queue. The limits are therefore arranged so that a
+//! conforming client never builds such a request:
+//!
+//! - **Push budget at or below the body limit**, and at or below the limit
+//!   of any proxy in front of the server. The engine cuts its queue into
+//!   requests of at most `push_bytes` and sends nothing larger.
+//! - **Payload cap below the push budget**, by the few hundred bytes of op
+//!   and request around a payload. Every record the validator admits then
+//!   fits a push, and the validator's cap is the one limit an application
+//!   ever meets, with a reason of the deployment's own wording.
+//!
+//! The body limit is still worth having with both rules kept. It is the
+//! only one of the three that holds against a client that keeps no budget
+//! of its own, and such a client is stranded by it: its request is turned
+//! away every time it is sent.
+//!
+//! The defaults satisfy both rules. A deployment with larger records moves
+//! all three limits together. To move the body limit, layer axum's own
+//! setting over the router:
+//!
+//! ```
+//! use axum::extract::DefaultBodyLimit;
+//! use conflux_server::http::{router, SingleWorkspace};
+//! use conflux_server::{MemoryServerStore, SyncCore};
+//! use std::sync::Arc;
+//!
+//! let core = Arc::new(SyncCore::new(MemoryServerStore::new()));
+//! let auth = Arc::new(SingleWorkspace("dev".into()));
+//! // Room for records of up to 4 MiB, with a validator to match and
+//! // `push_bytes` raised to 8 MiB or less on the clients.
+//! let app = router(core, auth).layer(DefaultBodyLimit::max(8 * 1024 * 1024));
+//! # let _: axum::Router = app;
+//! ```
+//!
+//! # Response size
+//!
+//! A page of changes ends at the `limit` the client asked for (capped here
+//! at 2,000) or at about 1 MiB of records, whichever comes first, and says
+//! so with `hasMore`. A client that pages until `hasMore` is false needs
+//! to know nothing of either bound. A page carries at least one record
+//! however large, so the largest page is about 1 MiB or one record.
+//!
+//! A snapshot is read in pages of the same size: `GET /v1/snapshot?after=0`
+//! answers with the first, and each page says where the next one starts
+//! ([`SnapshotPage`](conflux_core::types::SnapshotPage) has the whole
+//! procedure). A replica asks for a snapshot when it starts empty and when
+//! it has to repair itself, and however large the workspace, no response
+//! it gets is larger than about 1 MiB or one record.
+//!
+//! Without `after` the endpoint answers as it did before paging: the whole
+//! workspace read at one moment, in one response as large as its live
+//! records together. Clients older than paging ask that way. While any are
+//! in use, size the server's memory, and any proxy's response limits and
+//! timeouts, for the largest workspace it is to carry.
 //!
 //! # Mounting it
 //!
@@ -108,8 +183,11 @@ struct AppState<S: ServerStore> {
 
 /// Build the sync router. Nest or merge it into a larger app as needed.
 ///
-/// The router carries no request-size limit beyond axum's default body
-/// limit (2 MiB) and no rate limiting; add `tower` layers for either.
+/// A push body may be up to axum's default body limit (2 MiB). The router
+/// does not set that limit itself, so a `DefaultBodyLimit` layer added to
+/// it takes effect; the module docs say how the limit relates to the
+/// validator's payload cap and the client's push budget. There is no rate
+/// limiting; add a `tower` layer for that.
 pub fn router<S: ServerStore>(core: Arc<SyncCore<S>>, auth: Arc<dyn Authenticator>) -> Router {
     let state = Arc::new(AppState { core, auth });
     Router::new()
@@ -200,14 +278,31 @@ async fn changes<S: ServerStore>(
     }
 }
 
+#[derive(Deserialize)]
+struct SnapshotParams {
+    /// Present: one page, the live records past this position. Absent: the
+    /// whole workspace in one response, as clients older than paging ask.
+    after: Option<u64>,
+}
+
 async fn snapshot<S: ServerStore>(
     State(state): State<Arc<AppState<S>>>,
     headers: HeaderMap,
+    Query(params): Query<SnapshotParams>,
 ) -> impl IntoResponse {
     let workspace = match authorize(&state, &headers).await {
         Ok(ws) => ws,
         Err(code) => return code.into_response(),
     };
+    if let Some(after) = params.after {
+        return match state.core.snapshot_page(&workspace, after).await {
+            Ok(page) => Json(page).into_response(),
+            Err(e) => {
+                tracing::error!(error = %e, "snapshot page failed");
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        };
+    }
     match state.core.snapshot(&workspace).await {
         Ok(resp) if resp.records.len() > INLINE_SNAPSHOT_RECORDS => {
             // Same bytes and headers as `Json` would produce.

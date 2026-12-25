@@ -4,7 +4,8 @@
 //! ([`SyncCore`]), a pluggable storage contract ([`ServerStore`]) with an
 //! in-memory implementation, pluggable validation and merge policies, an
 //! axum HTTP + SSE layer ([`http::router`]), and an in-process
-//! [`loopback::LoopbackTransport`] for embedded use and tests.
+//! [`loopback::LoopbackTransport`] for embedded use and tests. A durable
+//! `ServerStore` over SQLite is in the `conflux-server-sqlite` crate.
 //!
 //! Minimal HTTP server:
 //!
@@ -23,12 +24,13 @@
 //!
 //! # What to implement for production
 //!
-//! The crate is a reference: correct, small, and deliberately not durable.
-//! A deployment keeps [`SyncCore`] and the HTTP layer as they are and
-//! supplies the parts that are its own:
+//! The crate is a reference: correct, small, and by itself not durable (its
+//! one store is in memory). A deployment keeps [`SyncCore`] and the HTTP
+//! layer as they are and supplies the parts that are its own:
 //!
-//! - a [`ServerStore`] over its database (the trait's docs list what must
-//!   never go backwards);
+//! - a durable [`ServerStore`]: `SqliteServerStore` from the
+//!   `conflux-server-sqlite` crate, or an implementation over its own
+//!   database (the trait's docs list what must never go backwards);
 //! - an [`http::Authenticator`] that maps its tokens to workspaces;
 //! - optionally a [`Validator`] and a [`MergePolicy`], when the defaults
 //!   ([`BasicValidator`], whole-record [`Lww`]) are not the right fit;
@@ -85,4 +87,7 @@ pub use policy::{
     ArrivalOrder, BasicValidator, FieldLww, FnValidator, Lww, MaxClockSkew, MergeOutcome,
     MergePolicy, Validator,
 };
-pub use store::{ChangePage, MemoryServerStore, ServerStore, ServerStoreError, WorkspaceMeta};
+pub use store::{
+    ChangePage, MemoryServerStore, ServerStore, ServerStoreError, WorkspaceMeta,
+    DEFAULT_RECEIPT_RETENTION,
+};

@@ -211,6 +211,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "conflux-server-sqlite"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "conflux-client",
+ "conflux-core",
+ "conflux-server",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tracing",
+]
+
+[[package]]
 name = "conflux-sqlite"
 version = "0.1.0"
 dependencies = [

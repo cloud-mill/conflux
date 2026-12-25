@@ -7,8 +7,9 @@
 //!
 //! - [`Wire`] wraps the transport: it records every request and can inject
 //!   transport-level faults the loopback cannot produce by itself.
-//! - [`FaultyStore`] wraps the local store: it can make capture or freezing
-//!   fail, which is how tests reach the engine's store-error paths.
+//! - [`FaultyStore`] wraps the local store: it can make capture, freezing
+//!   and other steps fail, which is how tests reach the engine's
+//!   store-error paths.
 //!
 //! Most tests run with Tokio's clock paused (`start_paused = true`). Time
 //! then only moves when every task is idle, and jumps straight to the next
@@ -24,10 +25,13 @@ use conflux_core::store::{LocalStore, PendingOp, StoreError};
 use conflux_core::transport::{EventStream, Transport, TransportError};
 use conflux_core::types::{
     Operation, PullRequest, PullResponse, PushRequest, PushResponse, Record, RecordKey,
-    RecoveryEntry, SnapshotResponse, SyncMeta,
+    RecoveryEntry, SnapshotPage, SnapshotResponse, SyncMeta,
 };
 use conflux_server::{LoopbackTransport, MemoryServerStore, ServerStore, SyncCore};
 use serde_json::Value;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -83,7 +87,7 @@ pub async fn server_data(core: &Core, collection: &str, id: &str) -> Option<Valu
         .map(|r| r.data)
 }
 
-// ----- transport wrapper ---------------------------------------------------
+// ----- transport wrapper -----
 
 /// A transport-level fault for [`Wire`] to inject.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,8 +125,15 @@ pub struct Wire {
     pushes: Mutex<Vec<(Instant, PushRequest)>>,
     pulls: Mutex<Vec<(Instant, PullRequest)>>,
     snapshots: AtomicUsize,
+    /// The `after` of every snapshot page asked for.
+    snapshot_pages: Mutex<Vec<u64>>,
+    /// Things that happen while a snapshot is being read: one is run
+    /// before each page after the first is fetched.
+    between_pages: Mutex<VecDeque<Meanwhile>>,
     silent_pushes: AtomicUsize,
 }
+
+type Meanwhile = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 impl Wire {
     fn new(inner: Arc<Loopback>, live_events: bool) -> Self {
@@ -136,6 +147,8 @@ impl Wire {
             pushes: Mutex::new(Vec::new()),
             pulls: Mutex::new(Vec::new()),
             snapshots: AtomicUsize::new(0),
+            snapshot_pages: Mutex::new(Vec::new()),
+            between_pages: Mutex::new(VecDeque::new()),
             silent_pushes: AtomicUsize::new(0),
         }
     }
@@ -198,8 +211,31 @@ impl Wire {
         self.pulls.lock().unwrap().iter().map(|(t, _)| *t).collect()
     }
 
+    /// How many times a snapshot was begun: a first page asked for, or
+    /// the whole asked for in one piece.
     pub fn snapshot_count(&self) -> usize {
         self.snapshots.load(Ordering::SeqCst)
+    }
+
+    /// The position each snapshot page request asked to start after.
+    pub fn snapshot_pages(&self) -> Vec<u64> {
+        self.snapshot_pages.lock().unwrap().clone()
+    }
+
+    /// Have `work` happen while a snapshot is being read: after one of its
+    /// pages has arrived and before the next is fetched. Each call queues
+    /// one such moment, in order.
+    pub fn between_pages(&self, work: impl Future<Output = ()> + Send + 'static) {
+        self.between_pages.lock().unwrap().push_back(Box::pin(work));
+    }
+
+    fn snapshot_fault(&self) -> Result<(), TransportError> {
+        match self.fault() {
+            Fault::Unauthorized => Err(TransportError::Unauthorized),
+            Fault::Garbled => Err(TransportError::Protocol("garbled reply".into())),
+            Fault::SnapshotDown => Err(TransportError::Unavailable("snapshot down".into())),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -249,12 +285,23 @@ impl Transport for Wire {
     async fn snapshot(&self) -> Result<SnapshotResponse, TransportError> {
         self.snapshots.fetch_add(1, Ordering::SeqCst);
         slow_link(&self.snapshot_delay).await;
-        match self.fault() {
-            Fault::Unauthorized => Err(TransportError::Unauthorized),
-            Fault::Garbled => Err(TransportError::Protocol("garbled reply".into())),
-            Fault::SnapshotDown => Err(TransportError::Unavailable("snapshot down".into())),
-            _ => self.inner.snapshot().await,
+        self.snapshot_fault()?;
+        self.inner.snapshot().await
+    }
+
+    async fn snapshot_page(&self, after: u64) -> Result<SnapshotPage, TransportError> {
+        self.snapshot_pages.lock().unwrap().push(after);
+        if after == 0 {
+            self.snapshots.fetch_add(1, Ordering::SeqCst);
+        } else {
+            let meanwhile = self.between_pages.lock().unwrap().pop_front();
+            if let Some(work) = meanwhile {
+                work.await;
+            }
         }
+        slow_link(&self.snapshot_delay).await;
+        self.snapshot_fault()?;
+        self.inner.snapshot_page(after).await
     }
 
     async fn events(&self) -> EventStream {
@@ -275,7 +322,7 @@ async fn slow_link(delay: &Mutex<Duration>) {
     }
 }
 
-// ----- store wrapper -------------------------------------------------------
+// ----- store wrapper -----
 
 /// A [`MemoryStore`] whose capture and freeze steps can be made to fail.
 #[derive(Default)]
@@ -284,6 +331,16 @@ pub struct FaultyStore {
     fail_capture: AtomicBool,
     fail_freeze: AtomicBool,
     fail_remove: AtomicBool,
+    fail_recovery: AtomicBool,
+    fail_stage: AtomicBool,
+    fail_staged_read: AtomicBool,
+    no_staging: AtomicBool,
+    /// The `limit` of each outbox read the engine made.
+    outbox_reads: Mutex<Vec<usize>>,
+    /// How many records each staged page held.
+    staged_pages: Mutex<Vec<usize>>,
+    /// How many records each snapshot handed over in one piece held.
+    whole_snapshots: Mutex<Vec<usize>>,
 }
 
 impl FaultyStore {
@@ -307,6 +364,47 @@ impl FaultyStore {
     /// the outbox (a disk that can no longer be written, say).
     pub fn fail_remove(&self, on: bool) {
         self.fail_remove.store(on, Ordering::SeqCst);
+    }
+
+    /// While on, `add_recovery` fails: nothing can be archived.
+    pub fn fail_recovery(&self, on: bool) {
+        self.fail_recovery.store(on, Ordering::SeqCst);
+    }
+
+    /// While on, `stage_snapshot` fails: a page of an arriving snapshot
+    /// cannot be written.
+    pub fn fail_stage(&self, on: bool) {
+        self.fail_stage.store(on, Ordering::SeqCst);
+    }
+
+    /// While on, `staged_record` fails: the snapshot is staged in full
+    /// and cannot be looked at.
+    pub fn fail_staged_read(&self, on: bool) {
+        self.fail_staged_read.store(on, Ordering::SeqCst);
+    }
+
+    /// While on, the store reports that it has no staging area, as one
+    /// written before staging existed does.
+    pub fn no_staging(&self, on: bool) {
+        self.no_staging.store(on, Ordering::SeqCst);
+    }
+
+    /// The size, in records, of every page staged so far.
+    pub fn staged_pages(&self) -> Vec<usize> {
+        self.staged_pages.lock().unwrap().clone()
+    }
+
+    /// The size, in records, of every snapshot the engine handed over in
+    /// one piece (having held all of it in memory).
+    pub fn whole_snapshots(&self) -> Vec<usize> {
+        self.whole_snapshots.lock().unwrap().clone()
+    }
+
+    /// How many ops each of the engine's outbox reads asked for, since
+    /// this was last called. (A test's own look at the whole outbox, which
+    /// asks for everything, is not counted.)
+    pub fn outbox_reads(&self) -> Vec<usize> {
+        std::mem::take(&mut *self.outbox_reads.lock().unwrap())
     }
 }
 
@@ -338,6 +436,7 @@ impl LocalStore for FaultyStore {
         generation: u64,
         cursor: u64,
     ) -> Result<(), StoreError> {
+        self.whole_snapshots.lock().unwrap().push(records.len());
         self.inner
             .replace_with_snapshot(records, generation, cursor)
             .await
@@ -351,6 +450,9 @@ impl LocalStore for FaultyStore {
     }
 
     async fn pending_ops(&self, limit: usize) -> Result<Vec<PendingOp>, StoreError> {
+        if limit != usize::MAX {
+            self.outbox_reads.lock().unwrap().push(limit);
+        }
         self.inner.pending_ops(limit).await
     }
 
@@ -402,6 +504,9 @@ impl LocalStore for FaultyStore {
     }
 
     async fn add_recovery(&self, entry: &RecoveryEntry) -> Result<(), StoreError> {
+        if self.fail_recovery.load(Ordering::SeqCst) {
+            return Err(injected("recovery"));
+        }
         self.inner.add_recovery(entry).await
     }
 
@@ -427,9 +532,48 @@ impl LocalStore for FaultyStore {
     async fn set_repair_pending(&self, pending: bool) -> Result<(), StoreError> {
         self.inner.set_repair_pending(pending).await
     }
+
+    // The same goes for the four that stage a snapshot: not forwarded, the
+    // wrapper would report no staging area and the engine would quietly
+    // take the other path.
+    async fn begin_staged_snapshot(&self) -> Result<bool, StoreError> {
+        if self.no_staging.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        self.inner.begin_staged_snapshot().await
+    }
+
+    async fn stage_snapshot(&self, records: &[Record]) -> Result<(), StoreError> {
+        if self.fail_stage.load(Ordering::SeqCst) {
+            return Err(injected("stage"));
+        }
+        self.staged_pages.lock().unwrap().push(records.len());
+        self.inner.stage_snapshot(records).await
+    }
+
+    async fn staged_record(
+        &self,
+        collection: &str,
+        id: &str,
+    ) -> Result<Option<Record>, StoreError> {
+        if self.fail_staged_read.load(Ordering::SeqCst) {
+            return Err(injected("staged read"));
+        }
+        self.inner.staged_record(collection, id).await
+    }
+
+    async fn replace_with_staged_snapshot(
+        &self,
+        generation: u64,
+        cursor: u64,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .replace_with_staged_snapshot(generation, cursor)
+            .await
+    }
 }
 
-// ----- replicas ------------------------------------------------------------
+// ----- replicas -----
 
 /// One running engine plus handles on everything around it.
 pub struct Replica {

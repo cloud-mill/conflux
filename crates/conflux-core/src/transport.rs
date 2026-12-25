@@ -67,7 +67,8 @@
 //! ```
 
 use crate::types::{
-    PullRequest, PullResponse, PushRequest, PushResponse, RemoteEvent, SnapshotResponse,
+    PullRequest, PullResponse, PushRequest, PushResponse, RemoteEvent, SnapshotPage,
+    SnapshotResponse,
 };
 use async_trait::async_trait;
 use futures_core::Stream;
@@ -123,8 +124,37 @@ pub trait Transport: Send + Sync + 'static {
     /// Fetch one page of the changefeed after `req.since`.
     async fn pull(&self, req: PullRequest) -> Result<PullResponse, TransportError>;
 
-    /// Fetch the full live state of the workspace.
+    /// Fetch the full live state of the workspace, in one piece.
+    ///
+    /// The engine asks for [`snapshot_page`](Self::snapshot_page) first
+    /// and comes here only when it has to hold the whole snapshot in
+    /// memory anyway (its store has no staging area). A transport that
+    /// crosses a network should still fetch it in bounded pieces and put
+    /// them together, as [`SnapshotWalk`](crate::snapshot::SnapshotWalk)
+    /// does, so that no single response grows with the workspace.
     async fn snapshot(&self) -> Result<SnapshotResponse, TransportError>;
+
+    /// Fetch one page of the workspace's live state: the records after
+    /// position `after`, where 0 asks for the first page.
+    /// [`SnapshotPage`] says how the pages fit together.
+    ///
+    /// This is what lets a replica take in a workspace larger than its
+    /// memory: the engine hands each page to its store as it arrives.
+    ///
+    /// The default is for a transport that cannot page. It answers with
+    /// the whole [`snapshot`](Self::snapshot) as a single, final page,
+    /// whatever `after` is, which the engine adopts as it always has.
+    async fn snapshot_page(&self, after: u64) -> Result<SnapshotPage, TransportError> {
+        let _ = after;
+        let whole = self.snapshot().await?;
+        Ok(SnapshotPage {
+            generation: whole.generation,
+            cursor: whole.cursor,
+            records: whole.records,
+            has_more: false,
+            next: whole.cursor,
+        })
+    }
 
     /// Live invalidation events. Implementations should emit
     /// [`RemoteEvent::Connected`] every time the underlying stream

@@ -88,12 +88,15 @@ pub enum SyncEvent {
         /// The records that changed, deletions included.
         keys: Vec<RecordKey>,
     },
-    /// The server refused an op; its payload is archived in the recovery
-    /// log and the queue keeps moving.
+    /// An op was given up on: the server refused it, or the engine set it
+    /// aside unsent because no push could carry it (it alone is over
+    /// `EngineConfig::push_bytes`, or its payload nests too deep). Its
+    /// payload is archived in the recovery log and the queue keeps moving.
     OpRefused {
         /// The refused op, payload included.
         op: Operation,
-        /// The validator's explanation.
+        /// The validator's explanation, or the engine's for an op it did
+        /// not send (those begin with "not sent").
         reason: String,
     },
     /// The merge policy skipped an op (e.g. a put lost to a tombstone).

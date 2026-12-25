@@ -8,16 +8,20 @@
 //! queued. Every sync cycle flushes before it pulls, so that takes either
 //! an interrupted flush (most tests arrange one with
 //! [`FaultyStore::fail_freeze`], which is the deterministic way) or an
-//! edit made while the pull itself is in flight (the last test here).
+//! edit made while the pull itself is in flight.
+//!
+//! A last group covers the conflict that involves no second writer at the
+//! moment it happens: an application writing back a record it read before
+//! a remote change arrived, and how a field-level patch avoids it.
 
 #[macro_use]
 mod common;
 
 use common::*;
-use conflux_client::{EngineConfig, SyncEvent, SyncStatus};
+use conflux_client::{EngineConfig, Patch, SyncEvent, SyncStatus};
 use conflux_core::resolver::{FieldLwwResolve, Resolution, Resolver};
 use conflux_core::types::{OpKind, Record, RecoveryKind};
-use conflux_server::{BasicValidator, FieldLww, Lww, MemoryServerStore, SyncCore};
+use conflux_server::{BasicValidator, FieldLww, Lww, MemoryServerStore, ServerStore, SyncCore};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,7 +58,7 @@ async fn two_conflicting_offline_edits(
     (a, b)
 }
 
-// ----- settled by the server ----------------------------------------------
+// ----- settled by the server -----
 
 #[tokio::test(start_paused = true)]
 async fn the_older_edit_loses_and_its_replica_repairs_itself() {
@@ -280,7 +284,7 @@ async fn a_deleted_id_can_be_recreated_when_the_policy_allows_resurrection() {
     assert_eq!(b.data("tasks", "t1").await, recreated);
 }
 
-// ----- settled by the client-side resolver --------------------------------
+// ----- settled by the client-side resolver -----
 
 /// Always lets the remote version win.
 struct RemoteWins;
@@ -574,4 +578,458 @@ async fn an_edit_made_while_a_pull_is_in_flight_is_not_overwritten_by_it() {
     assert_eq!(server_data(&core, "tasks", "t1").await, winner);
     assert_eq!(a.data("tasks", "t1").await, winner);
     assert_eq!(b.data("tasks", "t1").await, winner);
+}
+
+// ----- writing back a record read earlier -----
+
+/// The clock of one field of a field-merged record.
+fn field_clock(data: &Option<Value>, field: &str) -> Option<u64> {
+    data.as_ref()?.get("_f")?.get(field)?.as_u64()
+}
+
+/// An editor on `a` opens `tasks/t1` and keeps the copy it read. Then `b`
+/// marks the task done, and that change reaches `a`'s replica underneath
+/// the open editor. Returns the three and the editor's copy.
+async fn an_editor_holding_a_copy_that_went_stale() -> (Arc<Core>, Replica, Replica, Value) {
+    let (core, a, b) = resolver_rig(FieldLwwResolve).await;
+    let held = a.data("tasks", "t1").await.expect("the task");
+
+    let done = Patch::new().set("status", json!("done"));
+    assert!(b.sync.patch("tasks", "t1", done).await.unwrap());
+    settle_all(&[&a, &b]).await;
+    assert_eq!(
+        fields(a.data("tasks", "t1").await),
+        Some(json!({ "title": "base", "status": "done" }))
+    );
+    assert_eq!(held["status"], json!("open"));
+    (core, a, b, held)
+}
+
+/// What `put` does with a copy that went stale, pinned because it is the
+/// reason `patch` exists: the engine cannot tell a field the user set back
+/// from a field the user never saw change.
+#[tokio::test(start_paused = true)]
+async fn a_put_of_a_copy_read_earlier_reverts_what_arrived_since() {
+    let (core, a, b, mut held) = an_editor_holding_a_copy_that_went_stale().await;
+
+    // The user retitles the task and the editor saves its whole copy.
+    held["title"] = json!("A TITLE");
+    a.sync.put("tasks", "t1", held).await.unwrap();
+    settle_all(&[&a, &b]).await;
+
+    // The copy's "open" differed from what the replica showed, so it was
+    // stamped as an edit, the newest there is. It wins on the server and
+    // on `b`: the task is open again and nobody was told.
+    let reverted = Some(json!({ "title": "A TITLE", "status": "open" }));
+    assert_eq!(fields(server_data(&core, "tasks", "t1").await), reverted);
+    assert_eq!(fields(a.data("tasks", "t1").await), reverted);
+    assert_eq!(fields(b.data("tasks", "t1").await), reverted);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_patch_keeps_what_arrived_since_the_record_was_read() {
+    let (core, a, b, _held) = an_editor_holding_a_copy_that_went_stale().await;
+    let status_clock = field_clock(&a.data("tasks", "t1").await, "status");
+
+    // The same save, as the one field the user changed.
+    let retitle = Patch::new().set("title", json!("A TITLE"));
+    assert!(a.sync.patch("tasks", "t1", retitle).await.unwrap());
+    // Only that field was stamped: `status` still carries `b`'s clock.
+    let patched = a.data("tasks", "t1").await;
+    assert_eq!(field_clock(&patched, "status"), status_clock);
+    assert!(field_clock(&patched, "title") > status_clock);
+    settle_all(&[&a, &b]).await;
+
+    let both = Some(json!({ "title": "A TITLE", "status": "done" }));
+    assert_eq!(fields(server_data(&core, "tasks", "t1").await), both);
+    assert_eq!(fields(a.data("tasks", "t1").await), both);
+    assert_eq!(fields(b.data("tasks", "t1").await), both);
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_patches_to_different_fields_both_survive() {
+    let (core, a, b) = resolver_rig(FieldLwwResolve).await;
+
+    a.go_offline();
+    b.go_offline();
+    let retitle = Patch::new().set("title", json!("A TITLE"));
+    let close = Patch::new().set("status", json!("done"));
+    assert!(a.sync.patch("tasks", "t1", retitle).await.unwrap());
+    assert!(b.sync.patch("tasks", "t1", close).await.unwrap());
+
+    // Whoever reconnects first, and without either replica being told of
+    // a conflict.
+    let mut a_events = a.sync.events();
+    b.go_online();
+    b.settle().await;
+    a.go_online();
+    settle_all(&[&a, &b]).await;
+
+    let both = Some(json!({ "title": "A TITLE", "status": "done" }));
+    assert_eq!(fields(server_data(&core, "tasks", "t1").await), both);
+    assert_eq!(fields(a.data("tasks", "t1").await), both);
+    assert_eq!(fields(b.data("tasks", "t1").await), both);
+    while let Ok(event) = a_events.try_recv() {
+        assert!(
+            !matches!(
+                event,
+                SyncEvent::OpSkipped { .. } | SyncEvent::OpRefused { .. }
+            ),
+            "{event:?}"
+        );
+    }
+    assert!(a.sync.recovery().await.unwrap().is_empty());
+}
+
+/// A record from before its collection was field merged: it has no `_f`
+/// clocks yet. The first patch to reach it must stamp the field it changed
+/// and claim nothing else, or the second replica's patch to another field,
+/// stamped a moment later, would carry the old value of the first field
+/// back in as if it were an edit.
+#[tokio::test(start_paused = true)]
+async fn first_patches_to_different_fields_of_a_record_without_clocks_both_survive() {
+    for a_reconnects_first in [true, false] {
+        let core = Arc::new(SyncCore::with(
+            MemoryServerStore::new(),
+            BasicValidator::default(),
+            FieldLww::default(),
+        ));
+        // Written by a replica that does not field-merge the collection.
+        let old = Rig::new(&core).clock(500_000).spawn().await;
+        old.sync
+            .put(
+                "tasks",
+                "t1",
+                json!({ "title": "base", "status": "open", "note": "n" }),
+            )
+            .await
+            .unwrap();
+        old.settle().await;
+        let stored = server_data(&core, "tasks", "t1").await;
+        assert_eq!(
+            field_clock(&stored, "title"),
+            None,
+            "no clocks to begin with"
+        );
+
+        let mut config = test_config();
+        config.field_merged.insert("tasks".to_string());
+        let a = Rig::new(&core)
+            .clock(1_000_000)
+            .config(config.clone())
+            .spawn_with(|builder| builder.resolver(FieldLwwResolve))
+            .await;
+        let b = Rig::new(&core)
+            .clock(2_000_000)
+            .config(config)
+            .spawn_with(|builder| builder.resolver(FieldLwwResolve))
+            .await;
+        settle_all(&[&a, &b]).await;
+
+        a.go_offline();
+        b.go_offline();
+        let retitle = Patch::new().set("title", json!("A TITLE"));
+        let close = Patch::new().set("status", json!("done"));
+        assert!(a.sync.patch("tasks", "t1", retitle).await.unwrap());
+        assert!(b.sync.patch("tasks", "t1", close).await.unwrap());
+
+        // Each queued op stamps the one field its patch changed. The
+        // fields it merely carries keep the stamp of the version they came
+        // from, which loses to any edit made since.
+        let written_at = core
+            .store()
+            .get(WS, "tasks", "t1")
+            .await
+            .unwrap()
+            .unwrap()
+            .updated_at;
+        let queued = a.outbox().await;
+        let sent = &queued[0].op;
+        assert_eq!(field_clock(&sent.data, "title"), Some(sent.updated_at));
+        assert_eq!(field_clock(&sent.data, "status"), Some(written_at));
+        assert_eq!(field_clock(&sent.data, "note"), Some(written_at));
+        assert!(written_at < sent.updated_at);
+
+        let (first, second) = if a_reconnects_first {
+            (&a, &b)
+        } else {
+            (&b, &a)
+        };
+        first.go_online();
+        first.settle().await;
+        second.go_online();
+        settle_all(&[&a, &b, &old]).await;
+
+        let both = Some(json!({ "title": "A TITLE", "status": "done", "note": "n" }));
+        assert_eq!(fields(server_data(&core, "tasks", "t1").await), both);
+        for replica in [&a, &b, &old] {
+            assert_eq!(fields(replica.data("tasks", "t1").await), both);
+            assert!(replica.sync.recovery().await.unwrap().is_empty());
+        }
+    }
+}
+
+/// A fleet in which one replica does not field-merge the collection (an
+/// older build of the app, say): `plain` writes whole records without
+/// clocks, `merging` stamps its fields. Both start with
+/// `tasks/t1 = {"title": "base", "note": "old"}`, written by `plain`.
+async fn mixed_fleet(plain_wall_ms: u64, merging_wall_ms: u64) -> (Arc<Core>, Replica, Replica) {
+    let core = Arc::new(SyncCore::with(
+        MemoryServerStore::new(),
+        BasicValidator::default(),
+        FieldLww::default(),
+    ));
+    let plain = Rig::new(&core).clock(plain_wall_ms).spawn().await;
+    let mut config = test_config();
+    config.field_merged.insert("tasks".to_string());
+    let merging = Rig::new(&core)
+        .clock(merging_wall_ms)
+        .config(config)
+        .spawn_with(|builder| builder.resolver(FieldLwwResolve))
+        .await;
+    plain
+        .sync
+        .put("tasks", "t1", json!({ "title": "base", "note": "old" }))
+        .await
+        .unwrap();
+    settle_all(&[&plain, &merging]).await;
+    (core, plain, merging)
+}
+
+/// The merging replica's copy of `note` goes stale while it is offline,
+/// and it then edits `title` only. The field it did not touch must not
+/// come back over the write it never saw, although that write carries no
+/// clock to compare with.
+#[tokio::test(start_paused = true)]
+async fn a_stale_replica_does_not_overwrite_a_field_written_without_clocks() {
+    let (core, plain, merging) = mixed_fleet(500_000, 1_000_000).await;
+
+    merging.go_offline();
+    plain
+        .sync
+        .put("tasks", "t1", json!({ "title": "base", "note": "new" }))
+        .await
+        .unwrap();
+    plain.settle().await;
+    let retitle = Patch::new().set("title", json!("retitled"));
+    assert!(merging.sync.patch("tasks", "t1", retitle).await.unwrap());
+    assert_eq!(
+        fields(merging.data("tasks", "t1").await),
+        Some(json!({ "title": "retitled", "note": "old" })),
+        "the merging replica has not seen the new note"
+    );
+
+    merging.go_online();
+    settle_all(&[&plain, &merging]).await;
+
+    let both = Some(json!({ "title": "retitled", "note": "new" }));
+    assert_eq!(fields(server_data(&core, "tasks", "t1").await), both);
+    assert_eq!(fields(merging.data("tasks", "t1").await), both);
+    assert_eq!(fields(plain.data("tasks", "t1").await), both);
+}
+
+/// The whole-record write is the later of the two this time (the plain
+/// replica's clock is ahead). It wins every field, the retitled one
+/// included, exactly as it would between two replicas without clocks, and
+/// everyone ends up agreeing on it.
+#[tokio::test(start_paused = true)]
+async fn a_later_write_without_clocks_wins_over_an_earlier_field_edit() {
+    let (core, plain, merging) = mixed_fleet(2_000_000, 1_000_000).await;
+
+    merging.go_offline();
+    let retitle = Patch::new().set("title", json!("retitled"));
+    assert!(merging.sync.patch("tasks", "t1", retitle).await.unwrap());
+    // Later by the clock, and first to reach the server. (Written twice
+    // to make it later beyond doubt: both replicas have seen the same
+    // newest stamp, so the first write of each is one tick past it and
+    // the two would tie.)
+    for title in ["draft", "plain"] {
+        plain
+            .sync
+            .put("tasks", "t1", json!({ "title": title, "note": "new" }))
+            .await
+            .unwrap();
+    }
+    plain.settle().await;
+
+    merging.go_online();
+    settle_all(&[&plain, &merging]).await;
+
+    let later = Some(json!({ "title": "plain", "note": "new" }));
+    assert_eq!(fields(server_data(&core, "tasks", "t1").await), later);
+    assert_eq!(fields(merging.data("tasks", "t1").await), later);
+    assert_eq!(fields(plain.data("tasks", "t1").await), later);
+}
+
+/// An app turns field merging on for a collection in an update. A device
+/// that installs it has an edit from before still waiting to be sent, and
+/// edits the same record again. The older edit has no clocks of its own
+/// and must arrive all the same, whether the two leave as one op (the
+/// first had not been sent yet) or as two (it had, and is frozen).
+#[tokio::test(start_paused = true)]
+async fn an_edit_queued_before_field_merging_was_switched_on_still_arrives() {
+    for already_sent in [false, true] {
+        let core = Arc::new(SyncCore::with(
+            MemoryServerStore::new(),
+            BasicValidator::default(),
+            FieldLww::default(),
+        ));
+        let plain = Rig::new(&core).clock(500_000).spawn().await;
+        let device = Rig::new(&core).clock(1_000_000).spawn().await;
+        plain
+            .sync
+            .put("tasks", "t1", json!({ "title": "base", "note": "old" }))
+            .await
+            .unwrap();
+        settle_all(&[&plain, &device]).await;
+
+        // Before the update: a whole-record edit, made offline. Unless it
+        // is to count as sent, the flush is stopped short of freezing it.
+        device.go_offline();
+        device.store.fail_freeze(!already_sent);
+        device
+            .sync
+            .put(
+                "tasks",
+                "t1",
+                json!({ "title": "edited before", "note": "old" }),
+            )
+            .await
+            .unwrap();
+        device.sync.sync_now().await.unwrap();
+        device.sync.shutdown().await;
+
+        // After it: the same store, the collection now field merged.
+        let mut config = test_config();
+        config.field_merged.insert("tasks".to_string());
+        let updated = Rig::new(&core)
+            .clock(1_000_000)
+            .store(device.store.clone())
+            .config(config)
+            .offline()
+            .spawn_with(|builder| builder.resolver(FieldLwwResolve))
+            .await;
+        let renote = Patch::new().set("note", json!("edited after"));
+        assert!(updated.sync.patch("tasks", "t1", renote).await.unwrap());
+        let queued = updated.outbox().await;
+        assert_eq!(queued.len(), if already_sent { 2 } else { 1 });
+        // The field from before the update carries the stamp of the write
+        // that made it, not a fresh one and not none.
+        let last = &queued.last().unwrap().op;
+        let edited_before = field_clock(&last.data, "title").expect("a clock");
+        assert!(0 < edited_before && edited_before < last.updated_at);
+
+        updated.store.fail_freeze(false);
+        updated.go_online();
+        settle_all(&[&plain, &updated]).await;
+
+        let both = Some(json!({ "title": "edited before", "note": "edited after" }));
+        assert_eq!(fields(server_data(&core, "tasks", "t1").await), both);
+        assert_eq!(fields(updated.data("tasks", "t1").await), both);
+        assert_eq!(fields(plain.data("tasks", "t1").await), both);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_patches_to_one_field_settle_on_the_newer_everywhere() {
+    let (core, a, b) = resolver_rig(FieldLwwResolve).await;
+
+    // `b`'s clock is ahead of `a`'s, so its title is the newer one. Each
+    // also changes a field the other leaves alone.
+    a.go_offline();
+    b.go_offline();
+    let from_a = Patch::new()
+        .set("title", json!("from a"))
+        .set("owner", json!("a"));
+    let from_b = Patch::new().set("title", json!("from b")).remove("status");
+    assert!(a.sync.patch("tasks", "t1", from_a).await.unwrap());
+    assert!(b.sync.patch("tasks", "t1", from_b).await.unwrap());
+
+    a.go_online();
+    a.settle().await;
+    b.go_online();
+    settle_all(&[&a, &b]).await;
+
+    // The newer title, `a`'s new field, and `b`'s removal.
+    let merged = Some(json!({ "title": "from b", "owner": "a" }));
+    assert_eq!(fields(server_data(&core, "tasks", "t1").await), merged);
+    assert_eq!(fields(a.data("tasks", "t1").await), merged);
+    assert_eq!(fields(b.data("tasks", "t1").await), merged);
+    // The removal travels as a clock with no value, on every replica.
+    for replica in [&a, &b] {
+        let data = replica.data("tasks", "t1").await;
+        assert!(field_clock(&data, "status") > field_clock(&data, "owner"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_patch_made_while_a_pull_is_in_flight_merges_with_what_the_pull_brings() {
+    let (core, a, b) = resolver_rig(FieldLwwResolve).await;
+
+    // `b` closes the task. The event reaches `a`, whose link is slow.
+    a.wire.set_pull_delay(Duration::from_secs(2));
+    let close = Patch::new().set("status", json!("done"));
+    assert!(b.sync.patch("tasks", "t1", close).await.unwrap());
+    b.settle().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(a.sync.status(), SyncStatus::Syncing { pending: 0 });
+
+    // The user of `a` retitles the task while that pull is in flight. The
+    // patch is applied to what the replica holds now, without waiting.
+    let asked_at = tokio::time::Instant::now();
+    let retitle = Patch::new().set("title", json!("A TITLE"));
+    assert!(a.sync.patch("tasks", "t1", retitle).await.unwrap());
+    assert!(asked_at.elapsed() < Duration::from_millis(100));
+    assert_eq!(
+        fields(a.data("tasks", "t1").await),
+        Some(json!({ "title": "A TITLE", "status": "open" }))
+    );
+
+    // The pull then delivers `b`'s version over a record with a queued
+    // edit. The title on screen never goes back to "base" on the way.
+    let mut checks = 0;
+    while a.sync.status() != SyncStatus::Synced {
+        let shown = a.data("tasks", "t1").await.expect("the task");
+        assert_eq!(shown["title"], json!("A TITLE"));
+        checks += 1;
+        assert!(checks < 400, "replica did not settle");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    settle_all(&[&a, &b]).await;
+
+    let both = Some(json!({ "title": "A TITLE", "status": "done" }));
+    assert_eq!(fields(server_data(&core, "tasks", "t1").await), both);
+    assert_eq!(fields(a.data("tasks", "t1").await), both);
+    assert_eq!(fields(b.data("tasks", "t1").await), both);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_patch_in_a_collection_that_is_not_field_merged_is_a_whole_record_write() {
+    // Without field clocks there is nothing to merge by: the patched
+    // payload competes as one record, newest stamp wins. The patch is
+    // still applied to what the replica holds, which is all it promises.
+    let core = server();
+    let a = client(&core, 1_000_000).await;
+    let b = client(&core, 2_000_000).await;
+    a.sync
+        .put("notes", "n1", json!({ "title": "base", "status": "open" }))
+        .await
+        .unwrap();
+    settle_all(&[&a, &b]).await;
+
+    a.go_offline();
+    b.go_offline();
+    let retitle = Patch::new().set("title", json!("A TITLE"));
+    let close = Patch::new().set("status", json!("done"));
+    assert!(a.sync.patch("notes", "n1", retitle).await.unwrap());
+    assert!(b.sync.patch("notes", "n1", close).await.unwrap());
+    a.go_online();
+    b.go_online();
+    settle_all(&[&a, &b]).await;
+
+    // No `_f` member, and `b`'s newer record replaced `a`'s whole.
+    let winner = Some(json!({ "title": "base", "status": "done" }));
+    assert_eq!(server_data(&core, "notes", "n1").await, winner);
+    assert_eq!(a.data("notes", "n1").await, winner);
+    assert_eq!(b.data("notes", "n1").await, winner);
 }

@@ -5,9 +5,19 @@
 //! compacted), op receipts for idempotent replay, the monotone changefeed
 //! sequence, and the workspace generation.
 //!
-//! Production deployments implement this trait over their database
-//! (Postgres, SQLite, ...). [`SyncCore`](crate::SyncCore) serializes writes
-//! per workspace, so implementations only need per-call atomicity.
+//! Two implementations ship with Conflux: [`MemoryServerStore`] below, and
+//! a durable one over SQLite in the `conflux-server-sqlite` crate. A
+//! deployment with a database of its own implements this trait over it
+//! (Postgres, ...). [`SyncCore`](crate::SyncCore) serializes writes per
+//! workspace, so implementations only need per-call atomicity.
+//!
+//! A push reaches the store as one call,
+//! [`ServerStore::apply_batch`], however many ops it applies. A durable
+//! store that makes that call one transaction pays for one commit per push
+//! and not one per op.
+//!
+//! A new implementation can be checked against the contract suite the two
+//! provided ones pass: `crates/conflux-server-sqlite/tests/contract.rs`.
 //!
 //! # What must never go backwards
 //!
@@ -26,14 +36,18 @@
 //!
 //! The in-memory store below meets both for as long as the process lives,
 //! which is the whole of its durability: restarting a server built on it
-//! resets every workspace, and existing replicas cannot tell.
+//! resets every workspace, and existing replicas cannot tell. The SQLite
+//! store keeps both counters in its file, and has each commit on disk
+//! before it answers.
 //!
 //! # Housekeeping left to implementations
 //!
 //! Receipts and tombstones accumulate. A receipt is only needed until its
 //! client has seen the response, so anything older than the longest
-//! outage you intend to tolerate can go
-//! ([`MemoryServerStore::with_receipt_retention`] does exactly that).
+//! outage you intend to tolerate can go. Both stores that ship with
+//! Conflux let receipts go after [`DEFAULT_RECEIPT_RETENTION`] unless told
+//! otherwise ([`MemoryServerStore::with_receipt_retention`], and its
+//! counterpart on the SQLite store).
 //! Tombstones can be compacted once every replica has pulled past them; a
 //! replica that returns later than that must be made to re-bootstrap (bump
 //! the generation, or reject its cursor), or it would keep the deleted rows
@@ -42,8 +56,21 @@
 use async_trait::async_trait;
 use conflux_core::types::{Record, RecordKey};
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
+
+/// How long the stores that ship with Conflux recognise the retry of a
+/// push, unless given another retention: 30 days.
+///
+/// Long enough that a device can be switched off for a month with an
+/// unanswered push in its queue and still be answered from the receipt
+/// when it returns. A retry later than that is merged like a new op (see
+/// [`MemoryServerStore::with_receipt_retention`] for what that means
+/// under each policy). Short enough that receipts, at about a hundred
+/// bytes per applied op, stop growing with the age of the server: what is
+/// kept is one to two months of writes.
+pub const DEFAULT_RECEIPT_RETENTION: Duration = Duration::from_secs(30 * 24 * 3600);
 
 /// A server store failure. Reported to clients as an outage (HTTP 500),
 /// so they retry; never as a refusal.
@@ -141,8 +168,8 @@ pub trait ServerStore: Send + Sync + 'static {
     ) -> Result<WorkspaceMeta, ServerStoreError>;
 
     /// Store a record version and the receipt of the op that produced it,
-    /// returning the new seq. This is what a push calls for every applied
-    /// op.
+    /// returning the new seq. The default [`Self::apply_batch`] calls this
+    /// for every op a push applies.
     ///
     /// **Override this to make the two writes one transaction.** The
     /// default runs [`Self::apply`] and then [`Self::record_receipt`], so
@@ -161,9 +188,41 @@ pub trait ServerStore: Send + Sync + 'static {
         self.record_receipt(workspace, op_id, seq).await?;
         Ok(seq)
     }
+
+    /// Store the record versions a push applies, each with the receipt of
+    /// the op that produced it, in the order given. Returns their seqs in
+    /// the same order. This is what a push calls, once, after it has
+    /// decided every op: `writes` is never empty, and may name one record
+    /// more than once (each write then supersedes the one before it, as
+    /// separate calls would).
+    ///
+    /// **Override this to make the batch one transaction.** The default
+    /// runs [`Self::apply_with_receipt`] for each write in turn, which is
+    /// correct for any store and costs a durable one a commit per op. One
+    /// transaction costs one commit for the whole push, and a push of
+    /// hundreds of ops is common: it is how a client sends what it queued
+    /// while offline.
+    ///
+    /// The two differ in what a failure leaves behind, and both are safe.
+    /// One write at a time, the writes before the failure stay, with their
+    /// receipts, and the client's retry is answered from those and applies
+    /// the rest. As one transaction, nothing stays and the retry applies
+    /// them all. What a store must not do is keep a row without its
+    /// receipt, or report success for a write it did not keep.
+    async fn apply_batch(
+        &self,
+        workspace: &str,
+        writes: Vec<(Record, String)>,
+    ) -> Result<Vec<u64>, ServerStoreError> {
+        let mut seqs = Vec::with_capacity(writes.len());
+        for (record, op_id) in writes {
+            seqs.push(self.apply_with_receipt(workspace, record, &op_id).await?);
+        }
+        Ok(seqs)
+    }
 }
 
-// ---------------------------------------------------------------------------
+// ----- the in-memory store -----
 
 /// One workspace of the in-memory store.
 ///
@@ -301,24 +360,34 @@ impl Workspace {
 /// snapshot, say) does not hold up another, and readers of one workspace
 /// do not wait for each other.
 ///
-/// Receipts are kept for ever unless a retention is set with
+/// Receipts are dropped once they are older than
+/// [`DEFAULT_RECEIPT_RETENTION`], or than the retention set with
 /// [`Self::with_receipt_retention`]; every applied op costs about a hundred
 /// bytes until its receipt is dropped.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct MemoryServerStore {
     workspaces: RwLock<HashMap<String, Arc<RwLock<Workspace>>>>,
+    /// `None` keeps every receipt.
     receipt_retention: Option<Duration>,
 }
 
+impl Default for MemoryServerStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MemoryServerStore {
-    /// An empty store that keeps every receipt. Workspaces come into being
-    /// when first named.
+    /// An empty store that keeps receipts for
+    /// [`DEFAULT_RECEIPT_RETENTION`]. Workspaces come into being when first
+    /// named.
     pub fn new() -> Self {
-        Self::default()
+        Self::with_receipt_retention(DEFAULT_RECEIPT_RETENTION)
     }
 
     /// An empty store that drops op receipts once they are older than
     /// `retention`, which bounds the memory they take on a busy server.
+    /// [`Duration::MAX`] keeps every receipt for ever.
     ///
     /// A receipt is kept for at least `retention` and for at most twice
     /// that (longer only while its workspace receives no writes at all).
@@ -344,7 +413,7 @@ impl MemoryServerStore {
     pub fn with_receipt_retention(retention: Duration) -> Self {
         Self {
             workspaces: RwLock::default(),
-            receipt_retention: Some(retention),
+            receipt_retention: Some(retention).filter(|kept| *kept != Duration::MAX),
         }
     }
 
@@ -438,7 +507,10 @@ impl ServerStore for MemoryServerStore {
         Ok(self.read(workspace, |ws| {
             let mut changes: Vec<Record> = Vec::new();
             let mut has_more = false;
-            for (_, key) in ws.by_seq.range((since + 1)..) {
+            // An excluded bound, not `since + 1`: the largest cursor there
+            // is must be answered like any other, not overflow.
+            let after = (Bound::Excluded(since), Bound::Unbounded);
+            for (_, key) in ws.by_seq.range(after) {
                 if changes.len() >= limit {
                     has_more = true;
                     break;
@@ -511,6 +583,27 @@ impl ServerStore for MemoryServerStore {
         });
         drop(expired);
         Ok(seq)
+    }
+
+    async fn apply_batch(
+        &self,
+        workspace: &str,
+        writes: Vec<(Record, String)>,
+    ) -> Result<Vec<u64>, ServerStoreError> {
+        // One critical section for the whole push: a reader sees all of it
+        // or none of it, and the lock is taken once.
+        let (seqs, expired) = self.write(workspace, |ws| {
+            let mut seqs = Vec::with_capacity(writes.len());
+            let mut expired = Vec::new();
+            for (record, op_id) in writes {
+                let seq = ws.apply(record);
+                expired.push(self.add_receipt(ws, &op_id, seq));
+                seqs.push(seq);
+            }
+            (seqs, expired)
+        });
+        drop(expired);
+        Ok(seqs)
     }
 }
 
@@ -638,6 +731,11 @@ mod tests {
         let page = store.changes_since(WS, 40, 10).await.unwrap();
         assert!(page.changes.is_empty());
         assert_eq!(page.cursor, 40);
+
+        // The largest cursor a request can carry is answered the same way.
+        let page = store.changes_since(WS, u64::MAX, 10).await.unwrap();
+        assert!(page.changes.is_empty() && !page.has_more);
+        assert_eq!(page.cursor, u64::MAX);
     }
 
     #[tokio::test]
@@ -782,7 +880,7 @@ mod tests {
         );
     }
 
-    // ----- receipts -----------------------------------------------------------
+    // ----- receipts -----
 
     #[tokio::test]
     async fn receipts_are_kept_for_ever_by_default() {
@@ -863,6 +961,23 @@ mod tests {
         assert_eq!(receipts.get("op-1"), None);
     }
 
+    #[test]
+    fn a_store_keeps_receipts_for_a_month_unless_told_otherwise() {
+        let month = Some(Duration::from_secs(30 * 24 * 3600));
+        assert_eq!(MemoryServerStore::new().receipt_retention, month);
+        assert_eq!(MemoryServerStore::default().receipt_retention, month);
+        let hour = Duration::from_secs(3600);
+        assert_eq!(
+            MemoryServerStore::with_receipt_retention(hour).receipt_retention,
+            Some(hour)
+        );
+        // For ever is a retention that never runs out.
+        assert_eq!(
+            MemoryServerStore::with_receipt_retention(Duration::MAX).receipt_retention,
+            None
+        );
+    }
+
     #[tokio::test]
     async fn a_store_with_a_retention_forgets_old_receipts_and_keeps_recent_ones() {
         let retention = Duration::from_millis(20);
@@ -919,7 +1034,7 @@ mod tests {
         assert_eq!(store.op_receipt(WS, "second").await.unwrap(), None);
     }
 
-    // ----- locking ------------------------------------------------------------
+    // ----- locking -----
 
     #[test]
     fn work_in_one_workspace_does_not_block_another() {

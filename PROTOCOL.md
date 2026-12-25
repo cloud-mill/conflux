@@ -55,7 +55,9 @@ Otherwise each op is answered individually, in order:
 1. **Receipt replay**: if `opId` was applied before, answer
    `applied {seq}` with the original seq without re-applying.
 2. **Validation**: a refused op answers `refused {reason}` and is never
-   stored. An `updatedAt` above the largest valid stamp is always refused;
+   stored. An `updatedAt` above the largest valid stamp is always refused,
+   and so is a payload that nests arrays and objects more than 100 levels
+   deep (a bound every JSON parser on the way can be relied on to read);
    everything else is the server's policy. Refusals should be
    deterministic.
 3. **Merge**: the merge policy sees the record's current version and the
@@ -66,16 +68,83 @@ Otherwise each op is answered individually, in order:
 Response: `{generation, outcomes: [{opId, result}]}` where result is
 `{kind: applied, seq}` or `{kind: skipped|refused, reason}`.
 
+A refused or skipped op does not stop the ops after it, and a later op in
+the same push is merged against what the earlier ones made of its record.
+Whether the applied ops of one push are stored together or one by one is
+the server's choice, and a client cannot tell: if the server fails
+part-way the request fails as a whole, the client sends it again
+unchanged, and receipts answer for every op that had been stored. (The
+reference server decides all the ops of a push and then hands them to its
+store in one call, which a durable store commits once.)
+
+A server may limit the size of a request body. A request over the limit is
+answered `413` and applies nothing, not even the ops that would have
+fitted. The limit must leave room for the largest single op that validation
+admits: an op cannot be split, so one that fits no request can never be
+delivered. (The reference router accepts bodies of up to 2 MiB; its default
+validator admits payloads of up to 512 KiB.)
+
 ### GET /v1/changes?since=&limit=
 
 Response: `{generation, changes: [Record], cursor, hasMore}`. Rows are the
 latest versions with `seq > since`, ordered by seq. `cursor` is committed
 with the rows it describes: resuming from it never skips a change.
 
-### GET /v1/snapshot
+`limit` is the most rows the client will take, not a promise of that many.
+A server may end a page sooner (the reference server ends one at about
+1 MiB of records), as long as it sets `hasMore` and returns at least one
+row whenever one exists. A client pages until `hasMore` is false.
 
-Response: `{generation, cursor, records: [Record]}` - all live records (no
-tombstones), read atomically with the cursor and generation.
+### GET /v1/snapshot?after=
+
+One page of the workspace's live records (no tombstones). Response:
+`{generation, cursor, records: [Record], hasMore, next}`. The records are
+the live ones among the changefeed rows with `seq > after`, in seq order,
+as many as the server cares to send at once (the reference server stops at
+about 1 MiB, and sends at least one record if there is one to send, however
+large). `next` is where the following page starts, and `hasMore` says
+whether the changefeed went on past it. A page may be empty and still have
+`hasMore` set: that stretch of the feed held only deletions.
+
+The pages are not read at one moment, and need not be. The first page
+(`after=0`) carries, as `cursor`, the position the workspace stood at
+before the server read any record for it. To read a snapshot, a client:
+
+1. asks for the page after 0 and keeps its `cursor` (the base) and its
+   `generation`;
+2. while the last page had `hasMore` set and its `next` is below the base,
+   asks for the page after `next`, keeping the latest version (by seq) of
+   each record;
+3. unless the first page was the only one, reads `/v1/changes` from the
+   base until `hasMore` is false and applies it on top, tombstones
+   included. The cursor it ends on is the snapshot's cursor.
+
+Every record read in step 2 is at least as new as it was at the base, so
+whatever step 2 misses or gets too early, step 3 corrects: the result is
+the workspace as it was at the end of step 3. A client may also stop step
+3 early and resume pulling later from the cursor it reached; nothing it
+holds is then older than that cursor says. A page or a pull that reports
+another generation than the first page means the workspace was replaced on
+the way, and the client starts again from step 1. A server never fills one
+page from two generations.
+
+A client does not have to hold what it reads in memory. Nothing in steps 2
+and 3 arrives older than a version that arrived before it, so writing each
+answer to disk as it comes, a later version over an earlier one and a
+tombstone as a removal, gives the same result. The reference client does
+that with any snapshot of more than one page, and replaces its record
+cache only when step 3 is done.
+
+A first page with `hasMore` false is the whole workspace, exact as of its
+`cursor`, and there is nothing more to do.
+
+Without `after` the response is `{generation, cursor, records: [Record]}`:
+all live records, read atomically with the cursor and generation, in one
+response as large as the workspace. This is the form the endpoint had
+before paging, and the two are compatible in both directions. A server
+that does not know `after` ignores it and answers in this form, which a
+paging client reads as a first page with `hasMore` false. A client that
+does not send `after` gets this form from any server.
 
 ### GET /v1/events
 
@@ -115,6 +184,53 @@ after a lost response, the retry resends the exact payloads so receipts
 stay meaningful. The only permitted change to a frozen op is a generation
 restamp, and only because a stale-generation rejection fences the whole
 request before anything is applied.
+
+**Bounded pushes.** A push carries ops from the head of the queue, in queue
+order and with none passed over: as many as fit the client's bounds on the
+number of ops and on the size of the request. The size bound must not
+exceed what the server accepts in one request body (nor what a proxy on
+the way accepts), or a backlog of large records would form a request that
+is turned away every time it is sent. A `413` is an outage like any other
+failed request: the client does not drop, split or reorder work because of
+it. Ops frozen by an earlier attempt may travel in a different grouping
+than they first did, since receipts are per op; their payloads still may
+not change.
+
+**Undeliverable ops.** An op that no request can carry must not hold the
+queue. That is an op which alone exceeds the client's size bound, or whose
+payload nests deeper than validation allows. Sending it would get the
+whole request turned away each time, and everything queued behind it would
+wait for ever. The client treats such an op as `refused` without sending
+it: the op leaves the queue, its payload is kept where the user can get it
+back, and the self-repair rule below applies. A client should turn down a
+payload that nests too deep when it is written, before it is queued.
+
+**Field-level writes.** A client may offer a write that changes some fields
+of a record and keeps the rest. It is captured as a put of the resulting
+payload, formed from the record as the replica holds it at the moment of
+capture, in the same task that owns replica writes. It never creates a
+record: against one that is absent or deleted locally it does nothing.
+Nothing about it reaches the wire. It matters most where payloads carry
+per-field clocks for a field-merging server (the reference implementation
+keeps them in a reserved `_f` member of the payload). There a client stamps
+a put by comparing it with the record it holds at capture, so a write
+formed this way restamps only the fields it changed, while a put of a copy
+read earlier restamps every field that has changed since and so reverts
+other replicas' edits. A field the write leaves as it was keeps its clock,
+and never takes the stamp of the write: a write must not claim a field it
+did not change, or edits two replicas make to different fields would undo
+one another.
+
+A version that carries no clocks at all is a whole-record write, so every
+field of it, and the absence of every field it lacks, is as old as the
+version's `updatedAt`. Both sides read it that way. A client that leaves a
+field of such a version untouched stamps it with that `updatedAt`. A
+field-merging server that has clocks on one side of a merge only compares
+the other side by its `updatedAt`, field by field. This is what lets a
+collection take up field clocks while versions, and replicas, from before
+are still around: a put without clocks wins the fields it is newer for
+and no others, and a stale copy of a field never beats a newer write of
+it. (Two versions without clocks are merged by the whole-record policy.)
 
 **Serialized catch-up.** One task owns replica writes. A pull applies its
 rows and its end cursor in one atomic step, after validating everything it

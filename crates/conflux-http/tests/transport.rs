@@ -75,7 +75,7 @@ async fn all_errors(transport: &HttpTransport) -> Vec<TransportError> {
     ]
 }
 
-// ----- requests ---------------------------------------------------------------
+// ----- requests -----
 
 /// What the mock saw: one line per request.
 type Seen = Arc<Mutex<Vec<String>>>;
@@ -123,11 +123,17 @@ fn recording_server(seen: Seen) -> Router {
             "hasMore": true
         }))
     }
-    async fn snapshot(State(seen): State<Seen>, headers: HeaderMap) -> Json<Value> {
-        seen.lock()
-            .unwrap()
-            .push(format!("GET /v1/snapshot auth={}", auth_of(&headers)));
-        Json(json!({ "generation": 3, "cursor": 8, "records": [] }))
+    async fn snapshot(
+        State(seen): State<Seen>,
+        headers: HeaderMap,
+        RawQuery(query): RawQuery,
+    ) -> Json<Value> {
+        seen.lock().unwrap().push(format!(
+            "GET /v1/snapshot?{} auth={}",
+            query.unwrap_or_default(),
+            auth_of(&headers)
+        ));
+        Json(json!({ "generation": 3, "cursor": 8, "records": [], "hasMore": false, "next": 8 }))
     }
     Router::new()
         .route("/v1/push", post(push))
@@ -171,9 +177,254 @@ async fn each_call_sends_the_documented_request_and_decodes_the_reply() {
         [
             format!("POST /v1/push auth=Bearer s3cret body={expected_body}"),
             "GET /v1/changes?since=7&limit=3 auth=Bearer s3cret".to_string(),
-            "GET /v1/snapshot auth=Bearer s3cret".to_string(),
+            "GET /v1/snapshot?after=0 auth=Bearer s3cret".to_string(),
         ]
     );
+}
+
+// ----- snapshots, read in pages -----
+
+/// Answers a request, given what was asked (`snapshot?after=0`) and how
+/// many requests there have been, this one included.
+type Script = Arc<dyn Fn(&str, usize) -> (StatusCode, Value) + Send + Sync>;
+
+#[derive(Clone)]
+struct Played {
+    seen: Seen,
+    script: Script,
+}
+
+/// A server whose snapshot and changes endpoints answer from `script`,
+/// and note in `seen` what they were asked.
+async fn scripted(
+    seen: &Seen,
+    script: impl Fn(&str, usize) -> (StatusCode, Value) + Send + Sync + 'static,
+) -> String {
+    async fn play(State(played): State<Played>, uri: axum::http::Uri) -> (StatusCode, Json<Value>) {
+        let asked = uri.to_string().trim_start_matches("/v1/").to_string();
+        let nth = {
+            let mut seen = played.seen.lock().unwrap();
+            seen.push(asked.clone());
+            seen.len()
+        };
+        let (status, body) = (played.script)(&asked, nth);
+        (status, Json(body))
+    }
+    let played = Played {
+        seen: seen.clone(),
+        script: Arc::new(script),
+    };
+    serve(
+        Router::new()
+            .route("/v1/changes", get(play))
+            .route("/v1/snapshot", get(play))
+            .with_state(played),
+    )
+    .await
+}
+
+fn live(id: &str, seq: u64) -> Value {
+    json!({
+        "collection": "tasks", "id": id, "data": { "written": seq },
+        "updatedAt": 1000 + seq, "seq": seq
+    })
+}
+
+fn gone(id: &str, seq: u64) -> Value {
+    json!({
+        "collection": "tasks", "id": id, "data": null,
+        "updatedAt": 1000 + seq, "deleted": true, "seq": seq
+    })
+}
+
+fn page(generation: u64, cursor: u64, records: Value, more: Option<u64>) -> (StatusCode, Value) {
+    let (has_more, next) = match more {
+        Some(next) => (true, next),
+        None => (false, cursor),
+    };
+    let body = json!({
+        "generation": generation, "cursor": cursor, "records": records,
+        "hasMore": has_more, "next": next
+    });
+    (StatusCode::OK, body)
+}
+
+fn changes(generation: u64, cursor: u64, changes: Value, has_more: bool) -> (StatusCode, Value) {
+    let body = json!({
+        "generation": generation, "cursor": cursor, "changes": changes, "hasMore": has_more
+    });
+    (StatusCode::OK, body)
+}
+
+fn unscripted(asked: &str) -> (StatusCode, Value) {
+    (
+        StatusCode::IM_A_TEAPOT,
+        json!({ "not in the script": asked }),
+    )
+}
+
+/// What a snapshot holds, as `(id, seq)` in the order given.
+fn held(snapshot: &conflux_core::types::SnapshotResponse) -> Vec<(&str, u64)> {
+    snapshot
+        .records
+        .iter()
+        .map(|record| (record.id.as_str(), record.seq))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_snapshot_is_read_page_by_page_and_then_brought_up_to_the_present() {
+    let seen = Seen::default();
+    let base = scripted(&seen, |asked, _| match asked {
+        // The workspace stood at 6 when the first page was read.
+        "snapshot?after=0" => page(
+            3,
+            6,
+            json!([live("a", 1), live("b", 2), live("c", 3)]),
+            Some(3),
+        ),
+        // The feed has moved on by now (the page says so), but it has
+        // been read up to where the workspace stood at the start.
+        "snapshot?after=3" => page(3, 9, json!([live("d", 5), live("e", 6)]), Some(6)),
+        // What happened meanwhile: a deleted, b rewritten, f created...
+        "changes?since=6&limit=1000" => changes(
+            3,
+            9,
+            json!([gone("a", 7), live("b", 8), live("f", 9)]),
+            true,
+        ),
+        // ...and deleted again, and g created.
+        "changes?since=9&limit=1000" => {
+            changes(3, 11, json!([gone("f", 10), live("g", 11)]), false)
+        }
+        other => unscripted(other),
+    })
+    .await;
+
+    let snapshot = HttpTransport::new(&base).snapshot().await.unwrap();
+    assert_eq!((snapshot.generation, snapshot.cursor), (3, 11));
+    assert_eq!(
+        held(&snapshot),
+        [("c", 3), ("d", 5), ("e", 6), ("b", 8), ("g", 11)]
+    );
+    assert_eq!(snapshot.records[3].data, json!({ "written": 8 }));
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            "snapshot?after=0",
+            "snapshot?after=3",
+            "changes?since=6&limit=1000",
+            "changes?since=9&limit=1000",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_workspace_that_fits_one_page_takes_one_request() {
+    let seen = Seen::default();
+    let base = scripted(&seen, |asked, _| match asked {
+        "snapshot?after=0" => page(3, 2, json!([live("a", 1), live("b", 2)]), None),
+        other => unscripted(other),
+    })
+    .await;
+    let snapshot = HttpTransport::new(&base).snapshot().await.unwrap();
+    assert_eq!((snapshot.generation, snapshot.cursor), (3, 2));
+    assert_eq!(held(&snapshot), [("a", 1), ("b", 2)]);
+    assert_eq!(*seen.lock().unwrap(), ["snapshot?after=0"]);
+}
+
+#[tokio::test]
+async fn a_server_older_than_paging_answers_with_the_whole_workspace_at_once() {
+    // It does not know `after`, ignores it, and says nothing of pages.
+    let seen = Seen::default();
+    let base = scripted(&seen, |_, _| {
+        let whole = json!({
+            "generation": 3, "cursor": 40,
+            "records": [live("a", 1), live("b", 17), live("c", 39)]
+        });
+        (StatusCode::OK, whole)
+    })
+    .await;
+    let snapshot = HttpTransport::new(&base).snapshot().await.unwrap();
+    assert_eq!((snapshot.generation, snapshot.cursor), (3, 40));
+    assert_eq!(held(&snapshot), [("a", 1), ("b", 17), ("c", 39)]);
+    assert_eq!(*seen.lock().unwrap(), ["snapshot?after=0"]);
+}
+
+#[tokio::test]
+async fn a_snapshot_starts_over_when_the_workspace_is_replaced_under_it() {
+    // Replaced between two pages.
+    let seen = Seen::default();
+    let base = scripted(&seen, |asked, nth| match (nth, asked) {
+        (1, "snapshot?after=0") => page(3, 50, json!([live("old", 1)]), Some(10)),
+        (2, "snapshot?after=10") => page(4, 3, json!([]), None),
+        (3, "snapshot?after=0") => page(4, 3, json!([live("x", 2), live("y", 3)]), None),
+        (_, other) => unscripted(other),
+    })
+    .await;
+    let snapshot = HttpTransport::new(&base).snapshot().await.unwrap();
+    assert_eq!((snapshot.generation, snapshot.cursor), (4, 3));
+    assert_eq!(held(&snapshot), [("x", 2), ("y", 3)]);
+    assert_eq!(seen.lock().unwrap().len(), 3);
+
+    // Replaced after the last page, before the changes since were read.
+    let seen = Seen::default();
+    let base = scripted(&seen, |asked, nth| match (nth, asked) {
+        (1, "snapshot?after=0") => page(3, 2, json!([live("old", 1), live("older", 2)]), Some(2)),
+        (2, "changes?since=2&limit=1000") => changes(4, 1, json!([live("x", 1)]), false),
+        (3, "snapshot?after=0") => page(4, 1, json!([live("x", 1)]), None),
+        (_, other) => unscripted(other),
+    })
+    .await;
+    let snapshot = HttpTransport::new(&base).snapshot().await.unwrap();
+    assert_eq!((snapshot.generation, snapshot.cursor), (4, 1));
+    assert_eq!(held(&snapshot), [("x", 1)]);
+    assert_eq!(seen.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn a_workspace_replaced_on_every_reading_is_an_outage_not_an_endless_loop() {
+    let seen = Seen::default();
+    let base = scripted(&seen, |asked, nth| match asked {
+        "snapshot?after=0" => page(nth as u64, 5, json!([live("a", 1)]), Some(5)),
+        _ => changes(nth as u64, 5, json!([]), false),
+    })
+    .await;
+    let error = HttpTransport::new(&base).snapshot().await.unwrap_err();
+    assert!(matches!(error, TransportError::Unavailable(_)), "{error:?}");
+    // Three readings of two requests each, and no more.
+    assert_eq!(seen.lock().unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn a_snapshot_page_that_leads_nowhere_is_a_protocol_error() {
+    let seen = Seen::default();
+    let base = scripted(&seen, |asked, _| match asked {
+        "snapshot?after=0" => page(3, 100, json!([live("a", 1)]), Some(5)),
+        // More to come, it says, from where this page started.
+        "snapshot?after=5" => page(3, 100, json!([]), Some(5)),
+        other => unscripted(other),
+    })
+    .await;
+    let error = HttpTransport::new(&base).snapshot().await.unwrap_err();
+    assert!(matches!(error, TransportError::Protocol(_)), "{error:?}");
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_snapshot_fails_as_a_whole_when_one_of_its_requests_does() {
+    for failing in ["snapshot?after=3", "changes?since=6&limit=1000"] {
+        let seen = Seen::default();
+        let base = scripted(&seen, move |asked, _| match asked {
+            failed if failed == failing => (StatusCode::BAD_GATEWAY, json!({})),
+            "snapshot?after=0" => page(3, 6, json!([live("a", 1)]), Some(3)),
+            "snapshot?after=3" => page(3, 6, json!([live("b", 6)]), None),
+            other => unscripted(other),
+        })
+        .await;
+        let error = HttpTransport::new(&base).snapshot().await.unwrap_err();
+        assert!(matches!(error, TransportError::Unavailable(_)), "{error:?}");
+    }
 }
 
 #[tokio::test]
@@ -181,7 +432,10 @@ async fn without_a_token_no_authorization_header_is_sent() {
     let seen = Seen::default();
     let base = serve(recording_server(seen.clone())).await;
     HttpTransport::new(&base).snapshot().await.unwrap();
-    assert_eq!(*seen.lock().unwrap(), ["GET /v1/snapshot auth=<none>"]);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["GET /v1/snapshot?after=0 auth=<none>"]
+    );
 }
 
 #[tokio::test]
@@ -215,11 +469,11 @@ async fn a_custom_client_is_used_for_requests() {
         .unwrap();
     assert_eq!(
         *seen.lock().unwrap(),
-        ["GET /v1/snapshot auth=Custom scheme"]
+        ["GET /v1/snapshot?after=0 auth=Custom scheme"]
     );
 }
 
-// ----- failures ---------------------------------------------------------------
+// ----- failures -----
 
 #[tokio::test]
 async fn rejected_credentials_are_unauthorized() {
@@ -334,7 +588,7 @@ async fn a_server_that_does_not_answer_in_time_is_an_outage() {
     assert!(matches!(error, TransportError::Unavailable(_)), "{error:?}");
 }
 
-// ----- the event stream -------------------------------------------------------
+// ----- the event stream -----
 
 /// What the mock's `/v1/events` does on each successive connection.
 #[derive(Clone)]

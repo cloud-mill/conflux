@@ -6,6 +6,7 @@ members = [
     "crates/conflux-server",
     "crates/conflux-http",
     "crates/conflux-sqlite",
+    "crates/conflux-server-sqlite",
 ]
 
 [workspace.package]
@@ -20,6 +21,7 @@ conflux-client = { path = "crates/conflux-client" }
 conflux-server = { path = "crates/conflux-server" }
 conflux-http = { path = "crates/conflux-http" }
 conflux-sqlite = { path = "crates/conflux-sqlite" }
+conflux-server-sqlite = { path = "crates/conflux-server-sqlite" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

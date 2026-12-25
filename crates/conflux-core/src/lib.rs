@@ -63,14 +63,17 @@ pub mod hlc;
 pub mod merge;
 pub mod ordering;
 pub mod resolver;
+pub mod snapshot;
 pub mod store;
 pub mod transport;
 pub mod types;
 
 pub use resolver::{PendingWins, Resolution, Resolver};
+pub use snapshot::{SnapshotStep, SnapshotWalk};
 pub use store::{LocalStore, PendingOp, StoreError};
 pub use transport::{EventStream, Transport, TransportError};
 pub use types::{
     OpKind, OpOutcome, OpResult, Operation, PullRequest, PullResponse, PushRequest, PushResponse,
-    Record, RecordKey, RecoveryEntry, RecoveryKind, RemoteEvent, SnapshotResponse, SyncMeta,
+    Record, RecordKey, RecoveryEntry, RecoveryKind, RemoteEvent, SnapshotPage, SnapshotResponse,
+    SyncMeta, MAX_PAYLOAD_DEPTH,
 };
